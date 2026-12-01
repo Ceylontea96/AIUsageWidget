@@ -17,6 +17,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
+import cursor_token
+
 from quota_policy import (
     FIVE_HOURS,
     FIVE_HOUR_TOLERANCE,
@@ -674,7 +676,11 @@ class CursorAuth:
                 time.sleep(0.15)
         if last_error and not rowmap:
             raise RuntimeError("Cursor 설정 DB를 읽지 못했습니다. Cursor를 연 뒤 다시 시도하세요.")
-        self.access_token = rowmap.get("cursorAuth/accessToken") or ""
+        try:
+            # Cursor 3.30+ keeps the token encrypted with Electron safeStorage.
+            self.access_token = cursor_token.decode_token(rowmap.get("cursorAuth/accessToken") or "")
+        except Exception:
+            raise RuntimeError("Cursor 로그인 정보를 해독하지 못했습니다. Cursor에 다시 로그인하세요.") from None
         self.plan = rowmap.get("cursorAuth/stripeMembershipType") or "Cursor"
         if not self.access_token:
             raise RuntimeError("Cursor 액세스 토큰이 없습니다. Cursor에 다시 로그인하세요.")
