@@ -450,6 +450,17 @@ class SharedLoginTests(MonitorCase):
         self.assertEqual(m.validated_version, '2.1.280')
         self.assertEqual(m.mode, ca.FAST)
 
+    def test_a_retry_that_meets_the_usage_query_is_not_a_pass(self):
+        m = self.monitor()
+        self.session(200, 'busy')
+        answers = iter([[{'pid': 200, 'kind': 'interactive', 'status': 'idle'}], ca.AGENTS_BUSY])
+        self.agents_answer = lambda: next(answers)
+        self.tick(m)
+        self.tick(m)
+        self.assertEqual(self.agent_calls, 2)
+        self.assertIsNone(m.validated_version, "a busy lock is not Claude Code's answer")
+        self.assertEqual(m._checks_after, m.last_scan + ca.BUSY_RETRY_S)
+
     def test_agents_mode_keeps_its_answer_while_the_lock_is_taken(self):
         m = self.monitor()
         m.mode = ca.AGENTS

@@ -200,8 +200,17 @@ class ProcessJob:
     def kill(self) -> None:
         """End the process and every process it started."""
         with self._lock:
-            if self._handle is not None:
+            grouped = self._handle is not None
+            if grouped:
                 _kernel32().TerminateJobObject(self._handle, 1)
+        if not grouped and sys.platform == "win32":
+            # No job (the process could not join one): end the tree by pid,
+            # off the caller's thread, since taskkill can take seconds. The
+            # process itself goes last, or taskkill /T can no longer find
+            # its children.
+            threading.Thread(target=kill_tree, args=(self.process,), daemon=True,
+                             name="kill-tree").start()
+            return
         try:
             self.process.kill()
         except OSError:

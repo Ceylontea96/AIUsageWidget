@@ -362,7 +362,11 @@ class ClaudeActivityMonitor:
                 if outcome == 'retry':
                     time.sleep(1.0)
                     fresh, _ = self._read_sessions()
-                    outcome = self._compare(fresh or sessions, self.agents())
+                    result = self.agents()
+                    if result == AGENTS_BUSY:
+                        outcome = 'busy'
+                        return
+                    outcome = self._compare(fresh or sessions, result)
             except Exception:
                 LOG.exception('[Claude] agents --json check failed')
             finally:

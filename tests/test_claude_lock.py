@@ -186,6 +186,21 @@ class WorkerTreeTests(unittest.TestCase):
             self.assertFalse(runner.slots)
             self.assertIsNone(processes.created(child), "the worker's child outlived it")
 
+    def test_without_a_job_the_tree_is_ended_by_pid(self):
+        # Some hosts refuse to put a process in a job; the tree must still go.
+        api = Mock()
+        api.CreateJobObjectW.return_value = 0
+        process = Mock()
+        ended = threading.Event()
+        with patch.object(cli_process, '_kernel32', return_value=api), \
+                patch.object(cli_process, 'kill_tree', side_effect=lambda p: ended.set()) as kill_tree:
+            job = cli_process.ProcessJob(process)
+            self.assertFalse(job.grouped)
+            job.kill()
+            self.assertTrue(ended.wait(5))
+        kill_tree.assert_called_once_with(process)
+        process.kill.assert_not_called()  # taskkill /T needs the parent alive to find its children
+
     def test_claude_gets_a_longer_limit_than_other_services(self):
         runner = PollRunner()
         self.assertEqual(runner.timeout_for('claude'), p.CLAUDE_WORKER_TIMEOUT)
