@@ -48,6 +48,15 @@ AGENTS_BACKOFF_MAX = 60.0
 PARSE_BROKEN_S = 5.0
 # How often agents mode looks again at files it stopped trusting.
 FILE_RETRY_S = 30.0
+# `agents --json` that could not stand in for unreadable session files is
+# asked again only after this long. Asking every five seconds started a
+# Claude Code process each time for the same answer.
+PARSE_RECHECK_S = 1800.0
+# A check that found another of the widget's Claude Code runs under way (the
+# usage query) waits this long before it tries again.
+BUSY_RETRY_S = 10.0
+# What run_agents_json returns when the widget's Claude lock was taken.
+AGENTS_BUSY = 'busy'
 MAX_SESSION_BYTES = 16384
 MAX_ANCESTRY = 16
 # A session file keeps its size when its state changes: busy and idle are both
@@ -124,16 +133,25 @@ class WindowsProcesses:
 
 
 def run_agents_json():
-    """`claude agents --json` as a list, or None when it is missing or fails."""
+    """`claude agents --json` as a list, None when it is missing or fails.
+
+    It runs only in the widget's Claude lock and never waits for it: while the
+    usage query holds it the answer is AGENTS_BUSY and the caller asks later.
+    Two Claude Code processes of the widget then never refresh the shared
+    Claude login at the same moment.
+    """
     from claude_integration import resolve_claude_executable
     exe = resolve_claude_executable()
     if exe is None:
         return None
-    try:
-        done = cli_process.run([str(exe), 'agents', '--json'], timeout=AGENTS_TIMEOUT)
-        data = json.loads(done.stdout.decode('utf-8', 'replace')) if done.returncode == 0 else None
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return None
+    with cli_process.claude_lock(0) as held:
+        if not held:
+            return AGENTS_BUSY
+        try:
+            done = cli_process.run([str(exe), 'agents', '--json'], timeout=AGENTS_TIMEOUT)
+            data = json.loads(done.stdout.decode('utf-8', 'replace')) if done.returncode == 0 else None
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return None
     return data if isinstance(data, list) else None
 
 
@@ -177,6 +195,10 @@ class ClaudeActivityMonitor:
         self._agents_result = None
         self._agents_at = float('-inf')
         self._agents_active = False
+        self._checks_after = float('-inf')
+        self._parse_recheck_at = float('-inf')
+        # Live Claude Code sessions the widget did not start, from the last scan.
+        self.external_sessions = None
         self.was_visual = False
 
     # -- state -----------------------------------------------------------
@@ -296,7 +318,9 @@ class ClaudeActivityMonitor:
                 del self.parse_failures[name]
         for name in broken:
             self.parse_failures.setdefault(name, now)
-        if any(now - first >= PARSE_BROKEN_S for first in self.parse_failures.values()):
+        checks_allowed = now >= self._checks_after
+        if (checks_allowed and now >= self._parse_recheck_at
+                and any(now - first >= PARSE_BROKEN_S for first in self.parse_failures.values())):
             LOG.debug('[Claude] a live session file stayed unreadable %.0fs; checking with agents --json',
                       PARSE_BROKEN_S)
             self.parse_failures.clear()
@@ -312,9 +336,10 @@ class ClaudeActivityMonitor:
             for s in fresh:
                 self._own_cache[(s['pid'], str(s.get('procStart')))] = self._is_own(s['pid'], parents)
         mine = [s for s in live if not self._own_cache[(s['pid'], str(s.get('procStart')))]]
+        self.external_sessions = len(mine)
         if mine:
             version = mine[0].get('version')
-            if version != self.validated_version:
+            if version != self.validated_version and checks_allowed:
                 self._start_check(mine, reason='version')
         return any(_active(s) for s in mine)
 
@@ -330,6 +355,9 @@ class ClaudeActivityMonitor:
             outcome = 'unsupported'
             try:
                 result = self.agents()
+                if result == AGENTS_BUSY:
+                    outcome = 'busy'
+                    return
                 outcome = self._compare(sessions, result)
                 if outcome == 'retry':
                     time.sleep(1.0)
@@ -378,13 +406,19 @@ class ClaudeActivityMonitor:
             # An agents-mode poll that finished after the switch back to files.
             return
         LOG.debug('[Claude] agents --json check (%s): %s', reason, outcome)
+        if outcome == 'busy':
+            # The widget's usage query was running; ask again once it is done.
+            self._checks_after = self.last_scan + BUSY_RETRY_S
+            return
         if reason == 'version' and outcome in ('ok', 'inconclusive', 'unsupported'):
             # Readable files with nothing to compare against are still trusted,
             # and asking again every scan would only spawn more processes.
             self.validated_version = version
         elif reason == 'parse' and outcome == 'unsupported':
             # Nothing better to switch to: keep reading whatever files do parse.
-            LOG.debug('[Claude] agents --json unavailable; staying on session files')
+            self._parse_recheck_at = self.last_scan + PARSE_RECHECK_S
+            LOG.debug('[Claude] agents --json unavailable; staying on session files, asking again in %.0f min',
+                      PARSE_RECHECK_S / 60)
         elif outcome in ('mismatch', 'retry') or (reason == 'parse' and outcome != 'ok'):
             self._agents_reason = reason
             self._files_retry_at = self.last_scan
@@ -427,6 +461,12 @@ class ClaudeActivityMonitor:
                 agents, active = None, False
                 try:
                     agents = self.agents()
+                    if agents == AGENTS_BUSY:
+                        # The widget's usage query holds the Claude lock: keep
+                        # the last answer and ask at the next interval. Not a
+                        # failure, so the backoff stays where it was.
+                        active = self._agents_active
+                        return
                     if agents is not None and self.processes is not None:
                         parents = self.processes.parents()
                         active = any(_active(a) for a in agents if isinstance(a, dict)

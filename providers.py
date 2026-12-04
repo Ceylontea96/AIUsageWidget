@@ -1327,9 +1327,16 @@ def fetch_chatgpt(read: Callable[[], Any] | None = None) -> ProviderSnapshot:
 
 
 CLAUDE_DASHBOARD_URL = "https://claude.ai/settings/usage"
-# The CLI needs a few seconds for a control request. Stay under the 15s worker
-# deadline so a slow answer reports itself instead of being killed as a timeout.
-CLAUDE_CLI_TIMEOUT = 12.0
+# The CLI needs a few seconds for a control request, several times that while
+# the PC is busy. Each step has its own limit and all of them fit in
+# CLAUDE_CLI_BUDGET, under the worker deadline, so a slow answer reports itself
+# instead of the worker being killed in the middle of a Claude login refresh.
+CLAUDE_CLI_TIMEOUT = 15.0
+CLAUDE_AUTH_TIMEOUT = 4.0
+# Waiting for another Claude Code run of the widget, e.g. `agents --json` (5 s).
+CLAUDE_LOCK_WAIT = 8.0
+CLAUDE_CLI_BUDGET = 26.0
+CLAUDE_WORKER_TIMEOUT = 30.0
 
 
 def _claude_quota_item(
@@ -1607,23 +1614,29 @@ def claude_usage_from_control_output(raw_text: str, now: float | None = None) ->
         if isinstance(inner, dict):
             body = inner
     if body is None:
-        return error_snapshot(
+        snap = error_snapshot(
             "claude",
             "Claude",
             "Claude Code가 사용량을 돌려주지 않았습니다. 자동 재시도합니다.",
             CLAUDE_DASHBOARD_URL,
         )
+        snap.internal["outcome"] = "no_reply"
+        return snap
     if body.get("rate_limits_available") is False:
-        return error_snapshot(
+        # Signed out, or an account without plan limits; the caller asks which.
+        snap = error_snapshot(
             "claude",
             "Claude",
             "이 계정에서는 플랜 한도를 제공하지 않습니다.",
             CLAUDE_DASHBOARD_URL,
         )
+        snap.internal["outcome"] = "no_limits"
+        return snap
     windows = claude_windows_from_rate_limits(body.get("rate_limits"), body.get("limits"))
     if not windows or body.get("rate_limits_available", True) is not True:
         snap = error_snapshot("claude", "Claude", "Claude Code 사용량 형식을 확인할 수 없습니다. 지원되는 응답을 기다립니다.", CLAUDE_DASHBOARD_URL)
         snap.internal["feature_available"] = False
+        snap.internal["outcome"] = "format"
         return snap
     items = _claude_items(windows, current, "claude_cli")
     return _claude_snapshot(
@@ -1660,25 +1673,38 @@ def _claude_query_dir() -> str | None:
 
 
 def fetch_claude_cli(now: float | None = None) -> ProviderSnapshot:
-    """Ask the installed Claude Code for plan usage. No prompt, so no token spend."""
+    """Ask the installed Claude Code for plan usage. No prompt, so no token spend.
+
+    Claude Code may refresh the shared Claude login while it runs, so the
+    usage request and the sign-in check run inside the widget's Claude lock,
+    never beside another Claude Code the widget started. `claude --version`
+    does not touch the login and runs only when the request got no answer,
+    to say whether Claude Code is too old. The snapshot's internal `outcome`
+    and `timings` go to the widget's log.
+    """
     import subprocess
 
     import cli_process
     from claude_integration import claude_ready
 
     current = time.time() if now is None else float(now)
-    deadline = time.monotonic() + CLAUDE_CLI_TIMEOUT
+    deadline = time.monotonic() + CLAUDE_CLI_BUDGET
+    timings: dict[str, float] = {}
+
+    def finish(snap: ProviderSnapshot, outcome: str) -> ProviderSnapshot:
+        snap.internal["outcome"] = outcome
+        snap.internal["timings"] = {step: round(seconds, 1) for step, seconds in timings.items()}
+        return snap
+
+    def failure(message: str, outcome: str) -> ProviderSnapshot:
+        return finish(error_snapshot("claude", "Claude", message, CLAUDE_DASHBOARD_URL), outcome)
+
+    def remaining(limit: float) -> float:
+        return max(0.1, min(limit, deadline - time.monotonic()))
+
     executable = _claude_cli_executable()
     if executable is None:
-        return error_snapshot(
-            "claude",
-            "Claude",
-            "Claude Code를 찾지 못했습니다. 설치 후 다시 시도하세요.",
-            CLAUDE_DASHBOARD_URL,
-        )
-    ready, detail = claude_ready(executable=executable)
-    if not ready:
-        return error_snapshot("claude", "Claude", detail, CLAUDE_DASHBOARD_URL)
+        return failure("Claude Code를 찾지 못했습니다. 설치 후 다시 시도하세요.", "not_found")
     request = json.dumps(
         {
             "type": "control_request",
@@ -1687,48 +1713,72 @@ def fetch_claude_cli(now: float | None = None) -> ProviderSnapshot:
         },
         ensure_ascii=True,
     )
-    try:
-        # An npm install runs claude.cmd, which starts node; a timeout must end both.
-        completed = cli_process.run(
-            [
-                str(executable),
-                "-p",
-                "--output-format", "stream-json",
-                "--input-format", "stream-json",
-                "--verbose",
-            ],
-            input=(request + "\n").encode("utf-8"),
-            cwd=_claude_query_dir(),
-            timeout=max(0.1, deadline - time.monotonic()),
-        )
-    except subprocess.TimeoutExpired:
-        return error_snapshot(
-            "claude",
-            "Claude",
-            "Claude Code 조회가 시간을 초과했습니다. 자동 재시도합니다.",
-            CLAUDE_DASHBOARD_URL,
-        )
-    except OSError:
-        return error_snapshot(
-            "claude",
-            "Claude",
-            "Claude Code를 실행하지 못했습니다. 로그인 상태를 확인하세요.",
-            CLAUDE_DASHBOARD_URL,
-        )
-    text = (completed.stdout or b"").decode("utf-8", "replace")
-    snap = claude_usage_from_control_output(text, current)
-    if not snap.ok:
+    mark = time.monotonic()
+    with cli_process.claude_lock(CLAUDE_LOCK_WAIT) as held:
+        timings["wait"] = time.monotonic() - mark
+        if not held:
+            return failure("다른 Claude Code 확인이 끝나지 않았습니다. 자동 재시도합니다.", "busy")
+        mark = time.monotonic()
+        try:
+            # An npm install runs claude.cmd, which starts node; a timeout must end both.
+            completed = cli_process.run(
+                [
+                    str(executable),
+                    "-p",
+                    "--output-format", "stream-json",
+                    "--input-format", "stream-json",
+                    "--verbose",
+                ],
+                input=(request + "\n").encode("utf-8"),
+                cwd=_claude_query_dir(),
+                # Leave the sign-in check its time inside the budget.
+                timeout=remaining(min(CLAUDE_CLI_TIMEOUT, deadline - time.monotonic() - CLAUDE_AUTH_TIMEOUT)),
+            )
+        except subprocess.TimeoutExpired:
+            timings["usage"] = time.monotonic() - mark
+            return failure("Claude Code 조회가 시간을 초과했습니다. 자동 재시도합니다.", "timeout")
+        except OSError:
+            return failure("Claude Code를 실행하지 못했습니다. 로그인 상태를 확인하세요.", "launch_failed")
+        timings["usage"] = time.monotonic() - mark
+        text = (completed.stdout or b"").decode("utf-8", "replace")
+        snap = claude_usage_from_control_output(text, current)
+        if snap.ok:
+            return finish(snap, "ok")
+        outcome = str(snap.internal.get("outcome") or "error")
         # get_usage reports rate_limits_available=false for both signed-out
         # and unsupported accounts. Ask the CLI rather than reading credentials.
+        mark = time.monotonic()
         try:
-            status = cli_process.run([str(executable), "auth", "status"], timeout=2, cwd=_claude_query_dir())
+            status = cli_process.run(
+                [str(executable), "auth", "status"], timeout=remaining(CLAUDE_AUTH_TIMEOUT), cwd=_claude_query_dir()
+            )
             auth = json.loads(status.stdout)
             if isinstance(auth, dict) and auth.get("loggedIn") is False:
                 snap.error = "Claude Code 로그인이 필요합니다. 우클릭 → 서비스·로그인 관리 → Claude 로그인에서 연결하세요."
                 snap.internal["requires_login"] = True
+                outcome = "login"
         except (OSError, ValueError, subprocess.TimeoutExpired):
             pass
-    return snap
+        timings["auth"] = time.monotonic() - mark
+    if outcome == "no_reply":
+        # Claude Code older than get_usage answers nothing; say so if that is why.
+        mark = time.monotonic()
+        ready, detail = claude_ready(executable=executable)
+        timings["version"] = time.monotonic() - mark
+        if not ready:
+            snap.error = detail
+            outcome = "version"
+    return finish(snap, outcome)
+
+
+def describe_claude_query(snap: ProviderSnapshot, elapsed: float) -> str:
+    """One log line for a finished Claude usage query; no account details."""
+    meta = snap.internal or {}
+    outcome = meta.get("outcome") or ("ok" if snap.ok else "worker failed")
+    timings = meta.get("timings") if isinstance(meta.get("timings"), dict) else {}
+    steps = ", ".join(f"{step} {seconds:.1f}s" for step, seconds in timings.items()
+                      if isinstance(seconds, (int, float)))
+    return f"Claude usage query finished in {elapsed:.1f}s: {outcome}" + (f" ({steps})" if steps else "")
 
 
 def fetch_claude(now: float | None = None) -> ProviderSnapshot:

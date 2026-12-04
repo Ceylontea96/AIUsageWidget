@@ -416,5 +416,76 @@ class SettledFileTests(MonitorCase):
         self.assertEqual(m._settled, {})
 
 
+class SharedLoginTests(MonitorCase):
+    """`agents --json` is a Claude Code run too: it must not crowd the login."""
+
+    def test_unreadable_files_ask_agents_once_per_half_hour(self):
+        m = self.monitor()
+        self.procs.add(200, 5000)
+        (self.root / '200.json').write_text('not json', encoding='utf-8')
+        self.agents_answer = None
+        for _ in range(60):
+            self.tick(m)
+        self.assertEqual(self.agent_calls, 1, 'used to start Claude Code every five seconds')
+        self.now += ca.PARSE_RECHECK_S
+        for _ in range(int(ca.PARSE_BROKEN_S) + 2):
+            self.tick(m)
+        self.assertEqual(self.agent_calls, 2)
+
+    def test_a_check_that_meets_the_usage_query_waits_and_counts_nothing(self):
+        m = self.monitor()
+        self.session(200, 'busy')
+        self.agents_answer = ca.AGENTS_BUSY
+        self.tick(m)
+        self.tick(m)
+        self.assertEqual(self.agent_calls, 1)
+        self.assertIsNone(m.validated_version)
+        for _ in range(int(ca.BUSY_RETRY_S) - 2):
+            self.tick(m)
+        self.assertEqual(self.agent_calls, 1, 'waits while the query may still run')
+        self.agents_answer = [{'pid': 200, 'kind': 'interactive', 'status': 'busy'}]
+        for _ in range(4):
+            self.tick(m)
+        self.assertEqual(self.agent_calls, 2)
+        self.assertEqual(m.validated_version, '2.1.280')
+        self.assertEqual(m.mode, ca.FAST)
+
+    def test_agents_mode_keeps_its_answer_while_the_lock_is_taken(self):
+        m = self.monitor()
+        m.mode = ca.AGENTS
+        self.procs.add(200, 5000)
+        self.agents_answer = [{'pid': 200, 'status': 'busy'}]
+        self.tick(m)
+        self.assertTrue(self.tick(m))
+        self.agents_answer = ca.AGENTS_BUSY
+        for _ in range(12):
+            self.assertTrue(self.tick(m))
+        self.assertEqual(m._agents_failures, 0)
+
+    def test_sessions_the_widget_did_not_start_are_counted(self):
+        m = self.monitor()
+        self.procs.add(110, 2000, parent=WIDGET)
+        self.session(110, 'busy', created=2000, parent=WIDGET)
+        self.session(200, 'idle')
+        self.agents_answer = []
+        self.tick(m)
+        self.assertEqual(m.external_sessions, 1)
+
+
+class RunAgentsJsonTests(unittest.TestCase):
+    def test_a_taken_lock_starts_no_claude_code(self):
+        from contextlib import contextmanager
+
+        @contextmanager
+        def taken(wait):
+            yield False
+
+        with patch('claude_integration.resolve_claude_executable', return_value=Path('claude.exe')), \
+                patch.object(ca.cli_process, 'claude_lock', taken), \
+                patch.object(ca.cli_process, 'run') as run:
+            self.assertEqual(ca.run_agents_json(), ca.AGENTS_BUSY)
+        run.assert_not_called()
+
+
 if __name__ == '__main__':
     unittest.main()

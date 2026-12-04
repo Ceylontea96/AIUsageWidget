@@ -26,6 +26,7 @@ from claude_activity import UNAVAILABLE as CLAUDE_ACTIVITY_UNAVAILABLE, ClaudeAc
 from cursor_activity import BackgroundCursorActivityMonitor
 from providers import (
     claude_plan_label,
+    describe_claude_query,
     error_snapshot,
     fetch_claude,
     snapshot_from_dict,
@@ -2286,7 +2287,9 @@ class UsageWidget:
                 try:
                     if self.runner.start(key, now):
                         self.request_started[key] = now
-                        LOG.debug('[Usage] Claude usage query started')
+                        others = getattr(getattr(self, 'claude_activity', None), 'external_sessions', None)
+                        LOG.debug('[Usage] Claude usage query started (other Claude Code sessions: %s)',
+                                  '?' if others is None else others)
                 except OSError:
                     LOG.debug('[Usage] Claude usage query could not start')
         self.accept(key, self._claude_display_snapshot(snap, now))
@@ -2444,6 +2447,7 @@ class UsageWidget:
         if key == 'claude' and is_new:
             # Retain actionable worker errors between the 2-second cache reads.
             self.claude_cli_error = None if snap.ok else snap
+            LOG.debug('[Usage] %s', describe_claude_query(snap, now - self.request_started.get(key, now)))
             # Only an actual successful worker response advances CLI freshness.
             if snap.ok and not snap.stale and (snap.internal or {}).get('source') == 'claude_cli':
                 self.claude_cli_snapshot = snap

@@ -37,6 +37,7 @@ AI Usage 위젯(Windows, Python/Tk) 저장소에서 일하는 모든 AI 에이�
 - GPT는 Codex의 공식 로컬 인터페이스(`codex app-server`)로, Claude는 statusLine과 Claude Code CLI로만 읽습니다. 두 서비스의 로그인 토큰은 읽지 않습니다.
 - Cursor는 액세스 토큰만 읽기 전용으로 씁니다. 토큰을 갱신하거나 Cursor의 로그인 정보를 바꾸지 않습니다.
 - Cursor 3.30부터 액세스 토큰이 `cursor-safe-storage:v1:` 형식으로 암호화되어 있어, `cursor_token.py`가 `%APPDATA%\Cursor\Local State`의 DPAPI 키로 해독합니다(사용자 승인, 2026-12-01). 해독은 액세스 토큰에만 하고, 리프레시 토큰이나 다른 확장의 비밀값은 열지 않습니다. 해독한 토큰은 메모리에만 두고 파일·로그·캐시에 남기지 않습니다.
+- 위젯이 띄우는 Claude Code 실행(`claude -p`, `auth status`, `agents --json`, 자동 시작 등)은 모두 `cli_process.claude_lock`을 잡은 채로 합니다. Claude Code는 쓸 때마다 리프레시 토큰을 바꾸므로, 둘이 동시에 갱신하면 로그인이 풀립니다(anthropics/claude-code#91708). 오래 걸릴 수 있는 실행은 `cli_process.ProcessJob`이나 `cli_process.run`으로 띄워, 시간 초과 때 자식 프로세스까지 끝냅니다.
 - 설정, 캐시, 로그는 `%APPDATA%\AiUsageWidget`에 있고 저장소에는 없습니다.
 
 ## 코드 구조

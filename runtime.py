@@ -13,7 +13,8 @@ from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
 
-from providers import snapshot_from_dict
+import cli_process
+from providers import CLAUDE_WORKER_TIMEOUT, snapshot_from_dict
 from quota_policy import limiting_quota as canonical_limiting_quota
 
 
@@ -185,6 +186,8 @@ class Slot:
     started: float
     process: subprocess.Popen
     expired: bool = False
+    # The worker's process tree, so a timeout also ends the Claude Code it ran.
+    job: object = None
 
 
 class _ThreadHandle:
@@ -358,8 +361,12 @@ class PollRunner:
     listed in `inprocess` runs on a thread here instead (Codex's app-server,
     or a long-lived worker), with the same slot, deadline and result rules.
     """
-    def __init__(self, timeout=15, worker=None, inprocess=None):
+    def __init__(self, timeout=15, worker=None, inprocess=None, timeouts=None):
         self.timeout = timeout
+        # Claude's query may wait for another Claude Code run and then start
+        # Claude Code itself, which a busy PC slows several times over. Ending
+        # it early risks killing Claude Code in the middle of a login refresh.
+        self.timeouts = {'claude': CLAUDE_WORKER_TIMEOUT} if timeouts is None else dict(timeouts)
         self.worker = Path(worker or Path(__file__).with_name('poll_worker.py'))
         self.inprocess = dict(inprocess or {})
         self.slots = {}
@@ -378,23 +385,27 @@ class PollRunner:
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
         )
+        job = cli_process.ProcessJob(process)
         self.generation += 1
-        slot = Slot(self.generation, now, process)
+        slot = Slot(self.generation, now, process, job=job)
         self.slots[key] = slot
+        limit = self.timeout_for(key)
 
         def collect():
             payload = None
             try:
-                stdout, _ = process.communicate(timeout=self.timeout)
+                stdout, _ = process.communicate(timeout=limit)
                 if process.returncode == 0 and len(stdout) <= 1024 * 1024:
                     payload = json.loads(stdout.decode('utf-8'))
             except (subprocess.TimeoutExpired, OSError, ValueError, UnicodeError):
                 try:
-                    process.kill()
+                    job.kill()
                     process.communicate(timeout=2)
                 except (OSError, subprocess.TimeoutExpired):
                     pass
             finally:
+                # Ends anything the worker left running once it is done.
+                job.close()
                 self.results.put((key, slot.generation, payload))
 
         threading.Thread(target=collect, daemon=True, name='quota-reader-' + key).start()
@@ -420,6 +431,9 @@ class PollRunner:
         threading.Thread(target=run, daemon=True, name='quota-reader-' + key).start()
         return True
 
+    def timeout_for(self, key):
+        return self.timeouts.get(key, self.timeout)
+
     def reset(self, key):
         """Forget a provider's long-lived state, e.g. after its login changed."""
         job = self.inprocess.get(key)
@@ -431,16 +445,20 @@ class PollRunner:
         if slot:
             slot.expired = True
             try:
-                slot.process.kill()
+                if slot.job is not None:
+                    slot.job.kill()
+                else:
+                    slot.process.kill()
             except OSError:
                 pass
 
     def poll(self, now):
         events = []
         for key, slot in self.slots.items():
-            if not slot.expired and now - slot.started >= self.timeout:
+            limit = self.timeout_for(key)
+            if not slot.expired and now - slot.started >= limit:
                 self.cancel(key)
-                events.append((key, None, f'조회 시간이 {self.timeout:g}초를 초과했습니다. 자동 재시도합니다.'))
+                events.append((key, None, f'조회 시간이 {limit:g}초를 초과했습니다. 자동 재시도합니다.'))
         while True:
             try:
                 key, generation, payload = self.results.get_nowait()
