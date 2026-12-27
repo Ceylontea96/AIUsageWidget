@@ -203,6 +203,30 @@ class ClientTests(FakeServerCase):
         self.assertIsNotNone(self.processes[0].poll())
         self.assertFalse(server.running)
 
+    def test_a_restart_does_not_hold_the_window_but_never_overlaps(self):
+        server = self.server()
+        server.read_rate_limits()
+        release, order = threading.Event(), []
+        real_end, real_popen = server._end, server._popen
+
+        def slow_end(process, graceful=False):
+            release.wait(5)
+            real_end(process, graceful)
+            order.append('ended')
+
+        def popen(*args, **kwargs):
+            order.append('started')
+            return real_popen(*args, **kwargs)
+
+        with patch.object(server, '_end', side_effect=slow_end), patch.object(server, '_popen', side_effect=popen):
+            started = time.monotonic()
+            server.restart()
+            self.assertLess(time.monotonic() - started, 1)
+            self.assertFalse(server.running)
+            threading.Timer(0.3, release.set).start()
+            self.assertEqual(server.read_rate_limits()["rateLimits"]["planType"], "plus")
+        self.assertEqual(order, ['ended', 'started'])
+
     def test_the_spending_method_cannot_be_sent(self):
         self.assertEqual(cas.ALLOWED_METHODS, {"initialize", "account/rateLimits/read"})
         server = self.server()

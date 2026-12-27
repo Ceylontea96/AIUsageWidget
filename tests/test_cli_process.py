@@ -1,4 +1,5 @@
 import ctypes
+import os
 import subprocess
 import sys
 import tempfile
@@ -9,6 +10,22 @@ from unittest.mock import patch
 
 import cli_process
 from tests.support import integration
+
+
+class RunningTests(unittest.TestCase):
+    def test_an_ended_process_is_not_running_while_its_handle_is_held(self):
+        process = subprocess.Popen([sys.executable, '-c', 'pass'])
+        process.wait()
+        # `process` still holds a handle, so Windows still opens this number.
+        self.assertIsNone(cli_process.process_started(process.pid))
+        self.assertEqual(cli_process.process_image(process.pid), '')
+
+    def test_this_process(self):
+        started = cli_process.process_started(os.getpid())
+        self.assertLess(started / 1e7 - 11644473600, time.time())
+        self.assertEqual(cli_process.process_started(os.getpid()), started)
+        self.assertTrue(Path(cli_process.process_image(os.getpid())).name.lower().startswith('python'))
+        self.assertIsNone(cli_process.process_started(0))
 
 
 class FakeProcess:

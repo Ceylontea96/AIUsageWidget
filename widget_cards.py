@@ -262,6 +262,10 @@ class BarShimmer:
         """A one-off effect is playing, such as a card ring's moments."""
         return False
 
+    def _painting_effect(self):
+        """Whether _paint_shimmer draws a one-off effect right now."""
+        return False
+
     def _advance_effects(self, now):
         pass
 
@@ -296,13 +300,17 @@ class BarShimmer:
         tweening = self._tweening()
         if tweening:
             self._advance_tween(now)
+        # Asked before the effects move on, so the frame one ends in is drawn
+        # too. At 0% there is no light to draw it, and the ring kept the
+        # thickness of its last beat until the next change.
+        effect = self._painting_effect()
         self._advance_effects(now)
         live = self._shimmer_live()
         if live:
             self._advance_shimmer(now)
         elif self._fx_needed():
             self._hold_shimmer()
-        if tweening or live:
+        if tweening or live or effect:
             self._paint_shimmer()
 
     def _sync_frames(self):
@@ -531,7 +539,10 @@ def design_severity(value, stale=False, blocked=False):
 def reset_countdown(reset, now=None, monthly=False):
     if reset is None:
         return '정보 없음'
-    seconds = max(0, int(reset - (time.time() if now is None else now)))
+    left = reset - (time.time() if now is None else now)
+    if left <= -PASSED_RESET_GRACE:
+        return '지남'
+    seconds = max(0, int(left))
     if seconds == 0:
         return '곧'
     days, hours = seconds // 86400, seconds // 3600
@@ -928,9 +939,11 @@ class Card(BarShimmer, tk.Frame):
         if band in ('danger', 'critical') and RING_BANDS.index(band) > RING_BANDS.index(was_band):
             self._pulse_t0 = now
 
+    def _painting_effect(self):
+        return self._ghost is not None or self._refill_t0 is not None or self._pulse_t0 is not None
+
     def _moving(self):
-        return (self._ghost is not None or self._refill_t0 is not None or self._pulse_t0 is not None
-                or self._turn_t0 is not None)
+        return self._painting_effect() or self._turn_t0 is not None
 
     def _advance_effects(self, now):
         if self._turn_t0 is not None:

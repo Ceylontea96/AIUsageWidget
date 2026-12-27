@@ -194,9 +194,13 @@ def _load_json(path: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
-def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+def atomic_write_json(path: Path, payload: dict[str, Any], *, readable: bool = False) -> None:
+    """Replace `path` in one step. `readable` is for a file its owner edits by hand."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    encoded = json.dumps(payload, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+    if readable:
+        encoded = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    else:
+        encoded = json.dumps(payload, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
         with tmp.open("w", encoding="utf-8", newline="\n") as handle:
@@ -340,20 +344,46 @@ def load_session(session_key: str) -> dict[str, Any] | None:
     return clean if clean and clean["session_key"] == session_key else None
 
 
+# Every Claude Code session leaves one file here for good, and the widget reads
+# this folder every two seconds. A file is rewritten at each statusLine call, so
+# one untouched for longer than the longest window (7 days) has nothing left.
+UNUSED_AFTER_SECONDS = 8 * 24 * 60 * 60
+# file path -> ((write time, size), content) of its last good read
+_SESSION_MEMO: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
+
+
 def list_session_caches(now: float | None = None) -> list[dict[str, Any]]:
-    folder = sessions_dir()
-    if not folder.is_dir():
-        return []
-    items = []
-    for path in folder.glob("*.json"):
-        if path.name.startswith("."):
+    """Every session's validated cache that may still hold a current window.
+
+    Files are replaced whole, never written in place, so one with the same
+    write time and size is not opened again. What depends on the time is still
+    judged on every call.
+    """
+    current = time.time() if now is None else float(now)
+    items, read = [], {}
+    try:
+        with os.scandir(sessions_dir()) as entries:
+            files = [entry for entry in entries if entry.name.endswith(".json") and not entry.name.startswith(".")]
+    except OSError:
+        files = []
+    for entry in files:
+        try:
+            info = entry.stat()
+        except OSError:
             continue
-        data = _load_json(path)
+        if current - info.st_mtime > UNUSED_AFTER_SECONDS:
+            continue
+        stamp = (info.st_mtime_ns, info.st_size)
+        known = _SESSION_MEMO.get(entry.path)
+        data = known[1] if known is not None and known[0] == stamp else _load_json(Path(entry.path))
         if not data:
             continue
-        clean = validate_session_cache(data, now)
-        if clean and path.stem == clean["session_key"]:
+        read[entry.path] = (stamp, data)
+        clean = validate_session_cache(data, current)
+        if clean and entry.name[:-len(".json")] == clean["session_key"]:
             items.append(clean)
+    _SESSION_MEMO.clear()
+    _SESSION_MEMO.update(read)
     return items
 
 

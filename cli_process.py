@@ -126,8 +126,61 @@ def _kernel32():
             api.AssignProcessToJobObject.restype = wintypes.BOOL
             api.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
             api.TerminateJobObject.restype = wintypes.BOOL
+            api.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            api.OpenProcess.restype = wintypes.HANDLE
+            api.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            api.GetExitCodeProcess.restype = wintypes.BOOL
+            api.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+            api.GetProcessTimes.restype = wintypes.BOOL
+            api.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+                                                       ctypes.POINTER(wintypes.DWORD)]
+            api.QueryFullProcessImageNameW.restype = wintypes.BOOL
             _KERNEL32 = api
         return _KERNEL32
+
+
+_QUERY_LIMITED_INFORMATION = 0x1000
+_STILL_ACTIVE = 259
+
+
+@contextmanager
+def _running(pid):
+    """A query handle to `pid` while it is running, else None.
+
+    Opening a process also works after it has ended, for as long as anyone
+    (its parent, an antivirus) still holds a handle to it. Only the exit code
+    tells the two apart, and this access right is granted for any process.
+    """
+    api = _kernel32()
+    handle = api.OpenProcess(_QUERY_LIMITED_INFORMATION, False, int(pid)) if int(pid) > 0 else None
+    try:
+        code = ctypes.c_ulong()
+        alive = bool(handle) and api.GetExitCodeProcess(handle, ctypes.byref(code)) and code.value == _STILL_ACTIVE
+        yield handle if alive else None
+    finally:
+        if handle:
+            api.CloseHandle(handle)
+
+
+def process_started(pid) -> int | None:
+    """FILETIME at which the running process `pid` started, or None once it has ended."""
+    from ctypes import wintypes
+    with _running(pid) as handle:
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if handle is None or not _kernel32().GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+            return None
+        return (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+
+
+def process_image(pid) -> str:
+    """Path of the program the running process `pid` runs, or '' when unknown."""
+    from ctypes import wintypes
+    with _running(pid) as handle:
+        size = wintypes.DWORD(1024)
+        path = ctypes.create_unicode_buffer(size.value)
+        if handle is None or not _kernel32().QueryFullProcessImageNameW(handle, 0, path, ctypes.byref(size)):
+            return ""
+        return path.value
 
 
 def claude_lock_name() -> str:

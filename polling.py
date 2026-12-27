@@ -55,6 +55,24 @@ def retry_after_delay(value, now=None) -> float | None:
         return None
 
 
+# A provider may refill a moment after the time it gave.
+RESET_SETTLE = 3.0
+
+
+def exhausted_delay(policy: PollingPolicy, reset_at, now=None) -> float:
+    """The long exhausted pace, cut short so a reset shows up when it happens."""
+    try:
+        left = float(reset_at) - (time.time() if now is None else float(now))
+    except (TypeError, ValueError):
+        return policy.exhausted_interval
+    if not math.isfinite(left):
+        return policy.exhausted_interval
+    if left <= 0:
+        # It should be back already: look again at the ordinary pace.
+        return policy.normal_interval
+    return min(policy.exhausted_interval, left + RESET_SETTLE)
+
+
 def next_poll_delay(
     policy: PollingPolicy,
     *,
@@ -66,6 +84,7 @@ def next_poll_delay(
     active: bool = False,
     retry_after="",
     now=None,
+    reset_at=None,
 ) -> float:
     if failures:
         server_delay = retry_after_delay(retry_after, now)
@@ -73,7 +92,7 @@ def next_poll_delay(
     if not ok:
         return policy.normal_interval
     if blocked or hero_percent == 0:
-        return policy.exhausted_interval
+        return exhausted_delay(policy, reset_at, now)
     if active:
         return policy.active_interval
     if any(value <= policy.near_limit_percent for value in main_remaining):

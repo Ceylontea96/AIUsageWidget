@@ -8,6 +8,7 @@ from __future__ import annotations
 import math
 import re
 import time
+from dataclasses import replace
 
 from providers import dollars, fmt_local, to_float
 from quota_policy import (
@@ -22,6 +23,41 @@ from quota_policy import (
     window_matches,
 )
 from widget_theme import *  # noqa: F401,F403  colours and titles
+
+
+# A check normally lands within this long after a reset. Past it, a value read
+# before the reset no longer describes anything.
+PASSED_RESET_GRACE = 60.0
+
+
+def _reset_passed(item, now):
+    reset = to_float(getattr(item, 'reset_at', None))
+    return reset is not None and now - reset >= PASSED_RESET_GRACE
+
+
+def without_passed_limits(snap, now):
+    """`snap` with an old value's percentages dropped once their window has reset.
+
+    While checks keep failing the last value stays up as an old one. Its number
+    is wrong as soon as the quota refills, so it reads '—' from then on.
+    Returns `snap` itself when nothing changes.
+    """
+    if snap is None or not snap.ok or not snap.stale:
+        return snap
+
+    def cleared(items):
+        return [replace(item, used_percent=None, remaining_percent=None)
+                if item.remaining_percent is not None and _reset_passed(item, now) else item for item in items]
+
+    limits = cleared(snap.main_limits)
+    groups = [replace(group, limits=cleared(group.limits)) for group in snap.additional_groups]
+    if limits == snap.main_limits and groups == snap.additional_groups:
+        return snap
+    changes = {'main_limits': limits, 'additional_groups': groups, 'bars': []}
+    if limits and all(item.remaining_percent is None for item in limits):
+        # Amounts spent and credits were read in a period that is over too.
+        changes.update(hero_percent=None, billing=[])
+    return replace(snap, **changes)
 
 
 def _state_for(snap, remaining, blocked):
@@ -162,6 +198,44 @@ def service_status_text(snap, now=None):
         detail = f'이전 값 · {cause}' if cause else '이전 값'
         return f'{age} · {detail}' if age else detail
     return age
+
+
+def limit_notice(snaps):
+    """The footer's one line on services that ran out, run low or need a look: (text, urgent).
+
+    The danger colour alone covers all of these, so it said "used up" at 19%
+    left, and for a service the server restricts with some of it left.
+    """
+    empty, restricted, low, failed = [], [], [], []
+    for snap in snaps:
+        title = TITLES.get(snap.key, snap.title)
+        if not snap.ok:
+            if service_needs_actions(snap):
+                failed.append(title)
+            continue
+        if snap.stale:
+            continue
+        limits = [item for item in global_main_limits(snap) if item.remaining_percent is not None]
+        spent = [item for item in limits if item.remaining_percent <= 0]
+        blocked = representative_blocked(snap)
+        if spent and (blocked or len(spent) == len(limits)):
+            empty.append(title)
+        elif blocked:
+            restricted.append(title)
+        elif spent:
+            # Some of its limits still work, so name the one that does not.
+            empty.append(f'{title} {spent[0].display_name}')
+        elif service_state(snap) == 'danger':
+            low.append(title)
+    if empty:
+        return ', '.join(empty) + ' 사용량 소진', True
+    if restricted:
+        return ', '.join(restricted) + ' 사용 제한', True
+    if low:
+        return ', '.join(low) + ' 한도 임박', True
+    if failed:
+        return ', '.join(failed) + ' 확인 필요', False
+    return '', False
 
 
 def service_needs_actions(snap):

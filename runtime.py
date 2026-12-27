@@ -15,7 +15,7 @@ from pathlib import Path
 
 import cli_process
 from providers import CLAUDE_WORKER_TIMEOUT, snapshot_from_dict
-from quota_policy import limiting_quota as canonical_limiting_quota
+from quota_policy import global_main_limits, limiting_quota as canonical_limiting_quota
 
 
 def auth_paths():
@@ -143,33 +143,53 @@ class AuthWatcher:
 
 
 class AlertGate:
+    """Which quota alerts were already sent, one severity per quota.
+
+    One severity per provider hid every later alert: with Cursor's Other
+    Models at 0%, Cursor Models could run out without a word.
+    """
+
     def __init__(self, state=None):
         if not isinstance(state, dict):
             state = {}
         self.state = {k: v for k, v in (state or {}).items() if isinstance(v, int) and 0 <= v <= 2}
 
-    def observe(self, key, snap):
-        """Alert on the whole provider, judged by every global main quota.
+    def crossed(self, key, snap):
+        """[(severity, quota)] that reached a new severity, the most limiting first.
 
-        Scoped quota is deliberately absent: one exhausted feature must not
-        announce that the provider itself is finished.
+        Every global main quota is judged. Scoped quota is deliberately absent:
+        one exhausted feature must not announce that the provider is finished.
         """
         if not snap.ok or snap.stale:
-            return None
-        quota = canonical_limiting_quota(snap)
-        if quota is None:
-            return None
-        remaining = float(quota.remaining_percent)
-        severity = 2 if snap.blocked or remaining <= 0 else 1 if remaining <= 10 else 0
-        previous = self.state.get(key, 0)
-        # Rearm only after clear recovery, avoiding repeated 10% boundary noise.
-        if remaining > 12 and not snap.blocked:
-            self.state[key] = 0
-            return None
-        if severity > previous:
-            self.state[key] = severity
-            return severity
-        return None
+            return []
+        limiting = canonical_limiting_quota(snap)
+        if limiting is None:
+            return []
+        # Up to 3.16.0 the state held one severity for the whole provider. It
+        # counts as sent for each quota already that low, so an update does not
+        # repeat an alert. Between 10% and 12% only the limiting quota can be
+        # the one it was sent for.
+        legacy = self.state.pop(key, 0)
+        found = []
+        quotas = [item for item in global_main_limits(snap) if item.remaining_percent is not None]
+        for quota in sorted(quotas, key=lambda item: float(item.remaining_percent)):
+            name = f'{key}/{quota.quota_id}'
+            remaining = float(quota.remaining_percent)
+            blocked = snap.blocked and quota is limiting
+            severity = 2 if blocked or remaining <= 0 else 1 if remaining <= 10 else 0
+            # Rearm only after clear recovery, avoiding repeated 10% boundary noise.
+            if remaining > 12 and not blocked:
+                self.state.pop(name, None)
+            elif severity > max(self.state.get(name, 0), legacy):
+                self.state[name] = severity
+                found.append((severity, quota))
+            elif legacy and (severity or quota is limiting):
+                self.state[name] = max(self.state.get(name, 0), severity, 1)
+        return found
+
+    def observe(self, key, snap):
+        """The highest severity newly reached, or None."""
+        return max((severity for severity, _ in self.crossed(key, snap)), default=None)
 
 
 def limiting_quota(snap):
@@ -552,7 +572,9 @@ class ToastSender:
             payload = self.queue.get()
             try:
                 result = subprocess.run(
-                    [str(powershell), '-NoProfile', '-NonInteractive', '-File', str(script)],
+                    # Windows blocks script files by default ("Restricted").
+                    [str(powershell), '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                     '-File', str(script)],
                     input=json.dumps(payload, ensure_ascii=True).encode('ascii'),
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15,
                     creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),

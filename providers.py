@@ -56,7 +56,7 @@ class _LazyOpener:
 
 _OPENER = _LazyOpener()
 _CURSOR_MEM: dict[str, Any] = {}
-_PLAN_MEM: dict[str, Any] = {"name": "", "until": 0.0}
+_PLAN_MEM: dict[str, Any] = {"name": "", "until": 0.0, "login": ""}
 
 
 @dataclass
@@ -223,6 +223,10 @@ def http_json(
             retry_after = str(headers.get("Retry-After") or "")
         exc.close()
         return status, JsonPayload({}, retry_after)
+    except RuntimeError:
+        raise  # one of the three above, which already says what went wrong
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise RuntimeError("사용량 응답 형식이 올바르지 않습니다.") from None
     except Exception:
         raise RuntimeError("서버 연결을 확인한 뒤 다시 시도하세요.") from None
 
@@ -242,7 +246,11 @@ def fmt_local(ts: float | int | None, fmt: str = "%m/%d %H:%M") -> str:
         return ""
     if value > 10_000_000_000:
         value /= 1000.0
-    moment = datetime.fromtimestamp(value)
+    try:
+        moment = datetime.fromtimestamp(value)
+    except (OSError, OverflowError, ValueError):
+        # A nonsense time costs its own label, not the whole card.
+        return ""
     if fmt == "reset":
         return f"{moment.month}월 {moment.day}일 {moment.hour:02d}:{moment.minute:02d}"
     return moment.strftime(fmt)
@@ -702,7 +710,11 @@ class CursorAuth:
 
 def _cursor_plan_name(headers: dict[str, str], fallback: str) -> str:
     now = time.time()
-    if _PLAN_MEM["name"] and float(_PLAN_MEM["until"]) > now:
+    # The name belongs to the login it was read with. Another account's token
+    # can arrive in this same process: after a 401, or when the login is read
+    # again, before the file the widget watches shows the change.
+    login = headers["Authorization"]
+    if _PLAN_MEM["name"] and _PLAN_MEM["login"] == login and float(_PLAN_MEM["until"]) > now:
         return str(_PLAN_MEM["name"])
     try:
         status, body = http_json(
@@ -714,12 +726,25 @@ def _cursor_plan_name(headers: dict[str, str], fallback: str) -> str:
         if status < 400:
             info = body.get("planInfo") or {}
             name = str(info.get("planName") or fallback)
-            _PLAN_MEM["name"] = name
-            _PLAN_MEM["until"] = now + 1800
+            _PLAN_MEM.update(name=name, until=now + 1800, login=login)
             return name
     except Exception:
         pass
     return fallback
+
+
+def _cursor_cycle_unused(plan_usage: dict[str, Any], total_used: float | None) -> bool:
+    """A plan with an included amount of which nothing has been spent yet.
+
+    The answer seems to leave out fields that are 0, which right after a
+    billing reset would be both percentages. Only the whole amount still being
+    there says so: a missing `remaining` would be 0 by the same rule. Anything
+    else ends as an unknown format rather than as 100% left.
+    """
+    limit = to_float(plan_usage.get("limit"))
+    spent = [to_float(plan_usage.get(name)) for name in ("includedSpend", "totalSpend", "bonusSpend")]
+    return bool(limit and limit > 0 and to_float(plan_usage.get("remaining")) == limit
+                and not any((*spent, total_used)))
 
 
 def fetch_cursor() -> ProviderSnapshot:
@@ -763,6 +788,8 @@ def fetch_cursor() -> ProviderSnapshot:
     # never becomes quota: no hero, badge, alert, poll interval or history
     # reads it.
     total_used = to_float(plan_usage.get("totalPercentUsed"))
+    if auto_used is None and api_used is None and _cursor_cycle_unused(plan_usage, total_used):
+        auto_used = api_used = 0.0
     # billingCycleEnd arrives as a 13-digit millisecond string.
     reset_at = normalize_epoch_seconds(usage.get("billingCycleEnd"))
     reset_text = fmt_local(reset_at, "reset")

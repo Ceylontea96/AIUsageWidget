@@ -469,9 +469,14 @@ class AdditionalGroupTests(unittest.TestCase):
 
     def test_expanded_body_is_clamped_to_the_work_area(self):
         budget = additional_ui.expanded_body_budget(600, 100, lambda value: value)
-        self.assertEqual(budget, 200)
-        self.assertEqual(additional_ui.expanded_body_budget(2000, 100, lambda value: value), 380)
+        self.assertEqual(budget, 300, 'half the work area')
+        self.assertEqual(additional_ui.expanded_body_budget(2000, 100, lambda value: value), 480, 'the cap')
+        self.assertEqual(additional_ui.expanded_body_budget(600, 400, lambda value: value), 200, 'the room left')
         self.assertEqual(additional_ui.expanded_body_budget(200, 500, lambda value: value), 0)
+
+    def test_two_open_cards_still_leave_the_limits_their_room(self):
+        # 1080p with a taskbar: this used to be 0, so one row showed at a time.
+        self.assertEqual(additional_ui.expanded_body_budget(1040, 520, lambda value: value), 480)
 
 
 class BillingSeparationTests(unittest.TestCase):
@@ -579,6 +584,77 @@ class CursorInternalOnlyTests(unittest.TestCase):
         source = inspect.getsource(p)
         # providers.py may read it exactly twice: once to parse, once to store.
         self.assertEqual(source.count('totalPercentUsed'), 2)
+
+
+    def test_an_unused_billing_period_reads_as_full(self):
+        # Right after the billing reset the answer has no percentages at all.
+        snap = cursor({'limit': 2000, 'remaining': 2000})
+        self.assertEqual([item.remaining_percent for item in snap.main_limits], [100, 100])
+
+    def test_missing_percentages_are_not_a_guess_once_anything_was_spent(self):
+        for spent in ({'includedSpend': 5}, {'totalSpend': 5}, {'bonusSpend': 5}, {'totalPercentUsed': 1}, {'limit': None},
+                      {'remaining': None}, {'remaining': 0}, {'remaining': 500}, {'remaining': 2500},
+                      {'limit': 0, 'remaining': 0}, {'limit': -5, 'remaining': -5}, {'limit': float('nan'), 'remaining': float('nan')}):
+            with self.subTest(spent=spent), self.assertRaises(RuntimeError):
+                cursor({'limit': 2000, 'remaining': 2000, **spent})
+
+
+class LimitNoticeTests(unittest.TestCase):
+    """What the footer says about limits that ran out or run low."""
+
+    def gpt(self, *remaining, **kwargs):
+        names = (('primary_window', '5시간', 18000), ('secondary_window', '주간', 604800))
+        limits = [quota(raw, name, left, window_seconds=seconds)
+                  for (raw, name, seconds), left in zip(names, remaining)]
+        return ProviderSnapshot('chatgpt', 'Codex', 'Plus', True, None, '', main_limits=limits, **kwargs)
+
+    def test_low_is_not_reported_as_used_up(self):
+        self.assertEqual(widget_text.limit_notice([self.gpt(80, 60)]), ('', False))
+        self.assertEqual(widget_text.limit_notice([self.gpt(19, 60)]), ('GPT 한도 임박', True))
+        self.assertEqual(widget_text.limit_notice([self.gpt(0, 0)]), ('GPT 사용량 소진', True))
+        self.assertEqual(widget_text.limit_notice([self.gpt(0, 60, blocked=True)]), ('GPT 사용량 소진', True))
+
+    def test_a_restriction_with_some_left_is_not_used_up(self):
+        for left in (80, 5):
+            self.assertEqual(widget_text.limit_notice([self.gpt(left, 60, blocked=True)]), ('GPT 사용 제한', True))
+
+    def test_one_used_up_limit_is_named(self):
+        limits = [quota('autoPercentUsed', 'Cursor Models', 60, source='cursor'),
+                  quota('apiPercentUsed', 'Other Models', 0, source='cursor')]
+        snap = ProviderSnapshot('cursor', 'Cursor', 'Pro', True, None, '', main_limits=limits)
+        self.assertEqual(widget_text.limit_notice([snap]), ('Cursor Other Models 사용량 소진', True))
+
+    def test_an_old_value_says_nothing_about_now(self):
+        self.assertEqual(widget_text.limit_notice([self.gpt(0, 0, stale=True)]), ('', False))
+
+
+class PassedResetTests(unittest.TestCase):
+    """An old value stops being shown once the window it was read in has reset."""
+
+    def gpt(self, five_reset, week_reset, **kwargs):
+        limits = [quota('primary_window', '5시간', 3, window_seconds=18000, reset_at=five_reset),
+                  quota('secondary_window', '주간', 40, window_seconds=604800, reset_at=week_reset)]
+        return ProviderSnapshot('chatgpt', 'Codex', 'Plus', True, None, '', main_limits=limits, **kwargs)
+
+    def left(self, snap):
+        return [item.remaining_percent for item in snap.main_limits]
+
+    def test_only_the_window_that_reset_is_dropped(self):
+        snap = widget_text.without_passed_limits(self.gpt(1000, 9000, stale=True), 1100)
+        self.assertEqual(self.left(snap), [None, 40])
+        self.assertEqual(snap.main_limits[0].reset_at, 1000)
+        self.assertIs(widget_text.without_passed_limits(snap, 1200), snap, 'nothing more to drop')
+
+    def test_a_current_value_and_a_reset_just_now_are_left_alone(self):
+        for snap in (self.gpt(1000, 9000), self.gpt(1090, 9000, stale=True), self.gpt(None, None, stale=True)):
+            self.assertIs(widget_text.without_passed_limits(snap, 1100), snap)
+
+    def test_amounts_of_a_finished_period_go_too(self):
+        billing = [BillingItem('cursor:billing:limit', 'cursor', 'limit', 2000)]
+        snap = self.gpt(1000, 1000, stale=True, billing=billing)
+        self.assertEqual(widget_text.without_passed_limits(snap, 1100).billing, [])
+        self.assertEqual(widget_text.without_passed_limits(self.gpt(1000, 9000, stale=True, billing=billing), 1100).billing,
+                         billing)
 
 
 class ForwardCompatibilityTests(unittest.TestCase):

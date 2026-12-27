@@ -8,8 +8,10 @@ environment check, close to 1 MB a minute in a running widget.
 """
 import ctypes
 import gc
+import os
 import unittest
 
+import claude_activity
 import runtime
 import win32_windows
 
@@ -30,6 +32,11 @@ class NoNewTypesTests(unittest.TestCase):
 
     def test_monitor_lookup(self):
         self.assert_no_new_structures(win32_windows, lambda: win32_windows.monitor_area(0, 0))
+
+    def test_process_tree(self):
+        processes = claude_activity.WindowsProcesses()
+        self.assertIn(os.getpid(), processes.parents())
+        self.assert_no_new_structures(claude_activity, processes.parents)
 
     def test_session_lock_check(self):
         self.assert_no_new_structures(runtime, runtime.session_locked)

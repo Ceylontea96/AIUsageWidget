@@ -4,6 +4,7 @@ import os
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -50,6 +51,37 @@ class IntegrationStabilityTests(unittest.TestCase):
         self.assertTrue(integration.is_installed())
         self.assertEqual(integration.uninstall_statusline(), 'removed')
         self.assertEqual(integration.read_user_settings(), {'theme': 'dark'})
+
+    def test_the_users_settings_stay_readable(self):
+        integration._write_user_settings({'outputStyle': '한국어', 'env': {'A': '1'}})
+        text = (self.root / 'settings.json').read_text(encoding='utf-8')
+        self.assertIn('  "outputStyle": "한국어",\n', text)
+
+    def test_settings_saved_while_claude_answers_are_kept(self):
+        self.settings()
+
+        def ready(force=False):
+            data = integration.read_user_settings()
+            data['theme'] = 'light'
+            integration._write_user_settings(data)
+            return True, 'ok'
+
+        with patch.object(integration, 'claude_ready', side_effect=ready):
+            integration.install_statusline()
+        self.assertEqual(integration.read_user_settings()['theme'], 'light')
+        self.assertTrue(integration.is_installed())
+
+    def test_a_statusline_changed_while_claude_answers_is_not_replaced(self):
+        self.settings()
+        mine = {'type': 'command', 'command': 'echo new-status'}
+
+        def ready(force=False):
+            integration._write_user_settings({'statusLine': mine})
+            return True, 'ok'
+
+        with patch.object(integration, 'claude_ready', side_effect=ready), self.assertRaises(RuntimeError):
+            integration.install_statusline()
+        self.assertEqual(integration.current_statusline(), mine)
 
     def install_with_python(self, python):
         with patch.object(integration, '_python_executable', return_value=python):
@@ -333,6 +365,26 @@ class CacheTests(unittest.TestCase):
                 (bridge.sessions_dir() / (key * 64 + '.json')).write_bytes(content)
             chosen = bridge.select_session_cache(bridge.list_session_caches(1000), 1000)
             self.assertEqual(chosen['session_key'], 'a' * 64)
+
+    def test_unchanged_sessions_are_read_once_and_old_ones_not_at_all(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, AIUSAGE_CLAUDE_DIR=directory):
+            now = time.time()
+            for key in 'abc':
+                bridge.write_session_cache(key * 64, cache(key * 64, now))
+            old = bridge.sessions_dir() / ('c' * 64 + '.json')
+            os.utime(old, (now - bridge.UNUSED_AFTER_SECONDS - 60,) * 2)
+            keys = lambda: sorted(item['session_key'][0] for item in bridge.list_session_caches(now))
+            with patch.object(bridge, '_load_json', wraps=bridge._load_json) as load:
+                self.assertEqual(keys(), ['a', 'b'])
+                self.assertEqual(keys(), ['a', 'b'])
+                self.assertEqual(load.call_count, 2)
+                changed = cache('a' * 64, now)
+                changed['five_hour'] = {'used_percent': 55, 'remaining_percent': 45, 'resets_at': now + 500}
+                bridge.write_session_cache('a' * 64, changed)
+                shown = {item['session_key'][0]: item for item in bridge.list_session_caches(now)}
+                self.assertEqual(shown['a']['five_hour']['used_percent'], 55)
+                self.assertEqual(load.call_count, 3)
+            self.assertTrue(old.exists(), 'skipped, not deleted')
 
     def test_newer_invalid_session_cannot_replace_valid_one(self):
         newer = cache('b' * 64, 1010)

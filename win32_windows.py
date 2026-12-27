@@ -7,8 +7,12 @@ from __future__ import annotations
 
 import ctypes
 import os
+import time
 from ctypes import wintypes
+from pathlib import PureWindowsPath
 from tkinter import TclError
+
+import cli_process
 
 
 class _MonitorInfo(ctypes.Structure):
@@ -282,13 +286,18 @@ def lift_menu_windows(extra_hwnd=0):
 
 
 def process_alive(pid):
-    if pid <= 0:
-        return False
-    handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
-    if not handle:
-        return False
-    ctypes.windll.kernel32.CloseHandle(handle)
-    return True
+    return cli_process.process_started(pid) is not None
+
+
+def process_age(pid):
+    """Seconds since the running process `pid` started, or None once it has ended."""
+    started = cli_process.process_started(pid)
+    return None if started is None else time.time() - (started / 1e7 - 11644473600)
+
+
+def runs_python(pid):
+    """Whether `pid` runs Python, as every copy of the widget does."""
+    return PureWindowsPath(cli_process.process_image(pid)).name.lower().startswith('python')
 
 
 def terminate_pid(pid):

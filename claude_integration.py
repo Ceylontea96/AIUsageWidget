@@ -273,7 +273,7 @@ def _copy_bridge_script() -> None:
 def _write_user_settings(settings: dict[str, Any]) -> None:
     path = user_claude_settings_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write_json(path, settings)
+    atomic_write_json(path, settings, readable=True)
 
 
 def install_statusline() -> dict[str, Any]:
@@ -290,6 +290,11 @@ def install_statusline() -> dict[str, Any]:
     ready, detail = claude_ready(force=True)
     if not ready:
         raise RuntimeError(detail)
+    # Asking Claude Code for its version takes seconds. Keep what was saved to
+    # the settings meanwhile instead of writing the copy read before.
+    settings = read_user_settings()
+    if settings.get("statusLine") != current:
+        raise RuntimeError("설정하는 동안 statusLine이 바뀌었습니다. 다시 시도하세요.")
     if (owned or previous.get("installed")) and valid_backup(previous):
         original = previous.get("original_statusline")
     else:
@@ -349,10 +354,7 @@ def uninstall_statusline() -> str:
         _cleanup_files()
         return "restored"
     settings.pop("statusLine", None)
-    if settings:
-        _write_user_settings(settings)
-    else:
-        _write_user_settings(settings)
+    _write_user_settings(settings)
     _cleanup_files()
     return "removed"
 

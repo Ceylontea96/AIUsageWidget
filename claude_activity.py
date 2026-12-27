@@ -22,6 +22,7 @@ environment a process inherits, so it cannot tell who started a session.
 """
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import re
@@ -79,54 +80,44 @@ def claude_config_dir() -> Path:
     return Path(override) if override else Path.home() / '.claude'
 
 
+class _ProcessEntry(ctypes.Structure):
+    """PROCESSENTRY32W, defined once at import (see tests/test_win32_calls.py)."""
+    _fields_ = [('dwSize', ctypes.c_uint32), ('cntUsage', ctypes.c_uint32), ('th32ProcessID', ctypes.c_uint32),
+                ('th32DefaultHeapID', ctypes.c_size_t), ('th32ModuleID', ctypes.c_uint32),
+                ('cntThreads', ctypes.c_uint32), ('th32ParentProcessID', ctypes.c_uint32),
+                ('pcPriClassBase', ctypes.c_long), ('dwFlags', ctypes.c_uint32), ('szExeFile', ctypes.c_wchar * 260)]
+
+
 class WindowsProcesses:
     """Creation time and parent of a process, or None once it is gone."""
 
     def __init__(self):
-        import ctypes
         from ctypes import wintypes
-        self._ctypes, self._wt = ctypes, wintypes
+        self._wt = wintypes
         self._k32 = ctypes.WinDLL('kernel32', use_last_error=True)
-        self._k32.OpenProcess.restype = wintypes.HANDLE
-        self._k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         self._k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
         self._k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        for call in (self._k32.Process32FirstW, self._k32.Process32NextW):
+            call.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry)]
+        self._k32.CloseHandle.argtypes = [wintypes.HANDLE]
 
     def created(self, pid):
         """FILETIME of the process start, the same number Claude Code stores as procStart."""
-        ct, wt = self._ctypes, self._wt
-        handle = self._k32.OpenProcess(0x1000, False, int(pid))  # QUERY_LIMITED_INFORMATION
-        if not handle:
-            return None
-        try:
-            times = [wt.FILETIME() for _ in range(4)]
-            if not self._k32.GetProcessTimes(handle, *(ct.byref(t) for t in times)):
-                return None
-            return (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
-        finally:
-            self._k32.CloseHandle(handle)
+        return cli_process.process_started(pid)
 
     def parents(self):
         """pid -> parent pid for every running process, from one snapshot."""
-        ct, wt = self._ctypes, self._wt
-
-        class Entry(ct.Structure):
-            _fields_ = [('dwSize', wt.DWORD), ('cntUsage', wt.DWORD), ('th32ProcessID', wt.DWORD),
-                        ('th32DefaultHeapID', ct.c_size_t), ('th32ModuleID', wt.DWORD),
-                        ('cntThreads', wt.DWORD), ('th32ParentProcessID', wt.DWORD),
-                        ('pcPriClassBase', ct.c_long), ('dwFlags', wt.DWORD), ('szExeFile', ct.c_wchar * 260)]
-
         snapshot = self._k32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
-        if not snapshot or snapshot == wt.HANDLE(-1).value:
+        if not snapshot or snapshot == self._wt.HANDLE(-1).value:
             return {}
         result = {}
         try:
-            entry = Entry()
-            entry.dwSize = ct.sizeof(Entry)
-            ok = self._k32.Process32FirstW(snapshot, ct.byref(entry))
+            entry = _ProcessEntry()
+            entry.dwSize = ctypes.sizeof(entry)
+            ok = self._k32.Process32FirstW(snapshot, ctypes.byref(entry))
             while ok:
                 result[entry.th32ProcessID] = entry.th32ParentProcessID
-                ok = self._k32.Process32NextW(snapshot, ct.byref(entry))
+                ok = self._k32.Process32NextW(snapshot, ctypes.byref(entry))
         finally:
             self._k32.CloseHandle(snapshot)
         return result

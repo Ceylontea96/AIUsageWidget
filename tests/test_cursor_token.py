@@ -95,6 +95,9 @@ class CursorAuthTests(unittest.TestCase):
         self.db = root / 'User' / 'globalStorage' / 'state.vscdb'
         p._CURSOR_MEM.clear()
         self.addCleanup(p._CURSOR_MEM.clear)
+        plan = patch.dict(p._PLAN_MEM, {'name': '', 'until': 0.0, 'login': ''})
+        plan.start()
+        self.addCleanup(plan.stop)
 
     def store(self, token):
         con = sqlite3.connect(self.db)
@@ -124,6 +127,37 @@ class CursorAuthTests(unittest.TestCase):
         self.store(seal(FAKE_JWT, os.urandom(32)))
         with self.assertRaisesRegex(RuntimeError, '해독'):
             self.load()
+
+    def test_the_plan_name_follows_the_login(self):
+        # Both ways a new login arrives without a new worker process.
+        for refused in (True, False):
+            with self.subTest(refused=refused):
+                p._CURSOR_MEM.clear()
+                p._PLAN_MEM.update(name='', until=0.0, login='')
+                valid, asked = {'token-a', 'token-b'}, []
+
+                def server(method, url, headers, body):
+                    token = headers['Authorization'].removeprefix('Bearer ')
+                    asked.append((url.rsplit('/', 1)[1], token))
+                    if token not in valid:
+                        return 401, {}
+                    if url.endswith('GetPlanInfo'):
+                        return 200, {'planInfo': {'planName': f'Plan of {token}'}}
+                    return 200, {'planUsage': {'autoPercentUsed': 10, 'apiPercentUsed': 10}}
+
+                def read():
+                    with patch.dict(os.environ, {'APPDATA': self.dir.name}), patch.object(p, 'http_json', server):
+                        return p.fetch_cursor().plan
+
+                self.store('token-a')
+                self.assertEqual([read(), read()], ['Plan of token-a'] * 2)
+                self.assertEqual(asked.count(('GetPlanInfo', 'token-a')), 1, 'one login asks once')
+                self.store('token-b')
+                if refused:
+                    valid.remove('token-a')
+                else:
+                    p._CURSOR_MEM['loaded_at'] -= 601
+                self.assertEqual(read(), 'Plan of token-b')
 
     def test_cursor_files_are_left_unchanged(self):
         self.store(seal(FAKE_JWT, self.key))

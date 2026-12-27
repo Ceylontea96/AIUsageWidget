@@ -27,13 +27,20 @@ CHECK_EVERY = 30 * 60
 # ships. The next update removes what the old list had and the new one lacks.
 MANIFEST = 'package_files.json'
 STAGE_PREFIX = 'AIUsageWidget-update-'
+# A staged download is applied within a minute. One this old was abandoned.
+STAGE_ABANDONED = 24 * 60 * 60
 BACKUP_PREFIX = 'AIUsageWidget-backup-'
 APPLY_SCRIPT = 'AIUsageWidget-apply.py'
+# In each backup: the install folder its files belong to.
+BACKUP_OWNER = '.install-folder'
 WAIT_FOR_EXIT = 20.0
 APPLY_ATTEMPTS = 3
 LOG_LIMIT = 256 * 1024
 # The update dialog shows each change as one line of at most this many characters.
 NOTE_CHARS = 80
+# What publish_update.ps1 writes. parse_version() reads anything as some number,
+# so 'oops' was an old version and '9oops.0.0' a new one.
+VERSION_FORMAT = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+')
 
 
 def parse_version(text):
@@ -95,7 +102,7 @@ def pending_update(payload, local=APP_VERSION, feed=''):
     if feed and not same_release_origin(zip_url, feed):
         return None
     digest = str(payload.get('sha256') or '').strip().lower()
-    if digest and not re.fullmatch(r'[0-9a-f]{64}', digest):
+    if not re.fullmatch(r'[0-9a-f]{64}', digest):
         return None
     notes = str(payload.get('notes') or '').strip()
     return {'version': version, 'zip': zip_url, 'notes': notes, 'sha256': digest}
@@ -137,26 +144,53 @@ def update_confirm_text(info):
     return '\n'.join(lines)
 
 
+class _HttpsRedirects(urllib.request.HTTPRedirectHandler):
+    """Follow redirects to https addresses only.
+
+    To any host: GitHub hands release files over to another one.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not https_url(newurl):
+            raise urllib.error.HTTPError(req.full_url, code, 'redirect to an address without https', headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _open(url, timeout):
     req = urllib.request.Request(url, headers={'User-Agent': USER_AGENT})
-    return urllib.request.urlopen(req, timeout=timeout)
+    return urllib.request.build_opener(_HttpsRedirects).open(req, timeout=timeout)
+
+
+class FeedError(RuntimeError):
+    """The feed could not be read, so whether a newer version exists is unknown."""
 
 
 def fetch_latest(url, timeout=8):
+    """The newer version the feed offers, or None when this one is the latest.
+
+    Raises FeedError when the feed did not answer or makes no sense. That used
+    to be None too, and being offline was shown as being up to date.
+    """
     if not https_url(url):
-        return None
+        raise FeedError('not an https address')
     try:
         with _open(url, timeout) as resp:
             raw = resp.read(JSON_LIMIT + 1)
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
-        return None
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        raise FeedError('no answer') from exc
     if not raw or len(raw) > JSON_LIMIT:
-        return None
+        raise FeedError('empty or oversized answer')
     try:
         payload = json.loads(raw.decode('utf-8-sig'))
-    except (UnicodeError, json.JSONDecodeError):
-        return None
-    return pending_update(payload, feed=url)
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise FeedError('not JSON') from exc
+    version = str(payload.get('version') or '').strip() if isinstance(payload, dict) else ''
+    if not VERSION_FORMAT.fullmatch(version):
+        raise FeedError('no usable version')
+    info = pending_update(payload, feed=url)
+    if info is None and is_newer(version, APP_VERSION):
+        raise FeedError('a newer version without a usable download')
+    return info
 
 
 def _relative_name(name):
@@ -165,7 +199,7 @@ def _relative_name(name):
     if not name or name.endswith('/') or name.startswith('/'):
         return None
     parts = Path(name).parts
-    if '..' in parts or Path(name).is_absolute() or ':' in parts[0]:
+    if not parts or '..' in parts or Path(name).is_absolute() or ':' in parts[0]:
         return None
     return name
 
@@ -203,7 +237,7 @@ def is_git_checkout(folder):
     return (Path(folder) / '.git').exists()
 
 
-def download_and_stage(zip_url, timeout=60, sha256=''):
+def download_and_stage(zip_url, timeout=60, *, sha256):
     if not https_url(zip_url):
         raise RuntimeError('업데이트 주소가 올바르지 않습니다.')
     tmp = Path(tempfile.mkdtemp(prefix=STAGE_PREFIX))
@@ -223,14 +257,13 @@ def download_and_stage(zip_url, timeout=60, sha256=''):
                         raise RuntimeError('업데이트 파일이 너무 큽니다.')
                     digest.update(chunk)
                     out.write(chunk)
-        if sha256 and digest.hexdigest() != sha256.lower():
+        if digest.hexdigest() != sha256.lower():
             raise RuntimeError('받은 업데이트 파일이 배포된 파일과 다릅니다. 잠시 뒤 다시 시도하세요.')
         try:
             safe_extract(archive, extracted)
         except zipfile.BadZipFile:
             raise RuntimeError('업데이트 파일이 손상되었습니다. 잠시 뒤 다시 시도하세요.') from None
-        if not (extracted / 'usage_widget.py').is_file():
-            raise RuntimeError('업데이트 파일에 위젯이 없습니다.')
+        check_package(extracted)
         return extracted
     except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -291,48 +324,71 @@ def read_manifest(root):
     return [name for name in (_relative_name(item) for item in files if isinstance(item, str)) if name]
 
 
+def check_package(root):
+    """The files of the unpacked release in `root`. Raises unless it is whole.
+
+    What a package lacks is removed from the install, so an empty or half
+    deleted one removed the widget itself and counted as an update.
+    """
+    root = Path(root)
+    if not (root / 'usage_widget.py').is_file():
+        raise RuntimeError('업데이트 파일에 위젯이 없습니다.')
+    listed = read_manifest(root)
+    if 'usage_widget.py' not in listed or not all((root / name).is_file() for name in listed):
+        raise RuntimeError('업데이트 파일 일부가 빠져 있습니다. 잠시 뒤 다시 시도하세요.')
+    # A file the package carries counts, listed or not.
+    return sorted({*listed, *package_files(root)})
+
+
 def apply_update(source, target, backup):
     """Copy `source` over `target` and remove files the old package no longer has.
 
+    Nothing is touched unless `source` is a whole package, and one that loses a
+    file while it is copied fails like any other copy.
+
     All or nothing: every file that is overwritten or removed is saved to
     `backup` first, and any failure puts them back and deletes the files this
-    attempt added, then raises. Returns the number of obsolete files removed.
+    attempt added, then raises. A file counts as changed only once it was
+    replaced: one that is merely locked still has its old content, and trying
+    to restore it failed on the same lock and was reported as a lost file.
+    Returns the number of obsolete files removed.
     """
     source, target, backup = Path(source), Path(target), Path(backup)
+    new = check_package(source)
     old = set(read_manifest(target))
-    new_files = package_files(source)
-    # A file the new package carries is never obsolete, listed or not.
-    new = set(read_manifest(source)) | set(new_files)
-    new.add(MANIFEST)
     saved, created = [], []
     try:
-        for name in new_files:
+        for name in new:
             dest = target / name
-            if dest.exists():
+            existed = dest.exists()
+            if existed:
                 keep = backup / name
                 keep.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(dest, keep)
-                saved.append(name)
             else:
                 created.append(name)
             dest.parent.mkdir(parents=True, exist_ok=True)
             partial = dest.with_name(dest.name + '.updating')
-            shutil.copy2(source / name, partial)
-            os.replace(partial, dest)
+            try:
+                shutil.copy2(source / name, partial)
+                os.replace(partial, dest)
+            except BaseException:
+                partial.unlink(missing_ok=True)
+                raise
+            if existed:
+                saved.append(name)
         removed = 0
         root = target.resolve()
-        for name in sorted(old - new):
+        for name in sorted(old.difference(new)):
             dest = target / name
             if not dest.is_file() or root not in dest.resolve().parents:
                 continue
             keep = backup / name
             keep.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(dest, keep)
-            saved.append(name)
             dest.unlink()
+            saved.append(name)
             removed += 1
-        if MANIFEST not in new_files:
-            (target / MANIFEST).write_text(json.dumps({'files': sorted(new)}, indent=1), encoding='utf-8')
         return removed
     except BaseException as exc:
         lost = _roll_back(target, backup, saved, created)
@@ -352,21 +408,16 @@ class RollbackIncomplete(RuntimeError):
 def _roll_back(target, backup, saved, created):
     """Undo one attempt. Returns the saved files that could not be restored."""
     for name in created:
-        for path in (target / name, (target / name).with_name(Path(name).name + '.updating')):
-            try:
-                path.unlink()
-            except OSError:
-                pass
+        try:
+            (target / name).unlink()
+        except OSError:
+            pass
     lost = []
     for name in saved:
         try:
             shutil.copy2(backup / name, target / name)
         except OSError:
             lost.append(name)
-        try:
-            (target / name).with_name(Path(name).name + '.updating').unlink()
-        except OSError:
-            pass
     return lost
 
 
@@ -407,13 +458,33 @@ def _log(path, message):
         pass
 
 
-def _clean_temp(keep=()):
-    """Remove every staged download and backup, this run's and older ones."""
-    keep = {Path(path) for path in keep}
-    for pattern in (STAGE_PREFIX + '*', BACKUP_PREFIX + '*'):
-        for path in Path(tempfile.gettempdir()).glob(pattern):
-            if path not in keep:
-                shutil.rmtree(path, ignore_errors=True)
+def _clean_temp(source, restored=None):
+    """Remove this run's staged download (`source`) and abandoned older ones.
+
+    A recent one belongs to another install's update that has yet to run:
+    removing it left that update without its files.
+
+    A backup that is still here holds the only good copy of files some earlier
+    run could not put back. It goes only once an update of the same folder
+    (`restored`) has succeeded and made that install whole again.
+    """
+    temp = Path(tempfile.gettempdir())
+    for path in temp.glob(STAGE_PREFIX + '*'):
+        try:
+            abandoned = time.time() - path.stat().st_mtime > STAGE_ABANDONED
+        except OSError:
+            continue
+        if abandoned or path in Path(source).parents:
+            shutil.rmtree(path, ignore_errors=True)
+    if restored is None:
+        return
+    for path in temp.glob(BACKUP_PREFIX + '*'):
+        try:
+            owner = (path / BACKUP_OWNER).read_text(encoding='utf-8')
+        except (OSError, UnicodeError):
+            continue
+        if owner == str(Path(restored).resolve()):
+            shutil.rmtree(path, ignore_errors=True)
 
 
 def relaunch(target):
@@ -439,6 +510,7 @@ def run_apply(target, source, wait_pid, log=None, *, attempts=APPLY_ATTEMPTS, pa
     for attempt in range(1, attempts + 1):
         backup = Path(tempfile.mkdtemp(prefix=BACKUP_PREFIX))
         try:
+            (backup / BACKUP_OWNER).write_text(str(target.resolve()), encoding='utf-8')
             removed = apply_update(source, target, backup)
             applied = True
             _log(log, f'applied {source} to {target}; removed {removed} obsolete file(s)')
@@ -455,16 +527,11 @@ def run_apply(target, source, wait_pid, log=None, *, attempts=APPLY_ATTEMPTS, pa
                 shutil.rmtree(backup, ignore_errors=True)
         if attempt < attempts:
             time.sleep(pause)
-    if applied:
-        # A later attempt that succeeded made the install whole again.
-        for backup in kept:
-            shutil.rmtree(backup, ignore_errors=True)
-        kept.clear()
     try:
         launch(target)
     except OSError as exc:
         _log(log, f'restart failed: {exc!r}')
-    _clean_temp(keep=kept)
+    _clean_temp(source, restored=target if applied else None)
     return applied
 
 

@@ -181,6 +181,17 @@ def limiting_quota(snap: Any) -> Any | None:
     return min(candidates, key=lambda item: float(item.remaining_percent))
 
 
+def exhausted_reset(snap: Any) -> float | None:
+    """When the first used-up global main quota comes back, or None if unknown."""
+    resets = [
+        reset
+        for item in measured(global_main_limits(snap))
+        if float(item.remaining_percent) <= 0
+        and (reset := _number(getattr(item, "reset_at", None))) is not None
+    ]
+    return min(resets) if resets else None
+
+
 def service_remaining(snap: Any) -> float | None:
     """The risk channel's percentage: the most limiting global main quota.
 

@@ -411,6 +411,53 @@ class WidgetTests(unittest.TestCase):
                 self.assertEqual(u.recover_busy_lock(), 'activated')
                 kill.assert_not_called()
 
+    def recover(self, *, age, python=True, windows=()):
+        """recover_busy_lock with a lock held by process 4242: (result, was it ended)."""
+        ages, shown = list(age), list(windows)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'widget.instance').write_text('4242\n0\n', encoding='ascii')
+            with patch.object(u, 'APP_DIR', root), patch.object(u.time, 'sleep') as self.slept, \
+                    patch.object(u, 'activate_existing', side_effect=lambda: bool(shown) and shown.pop(0)), \
+                    patch.object(u, 'process_age', side_effect=lambda pid: ages.pop(0) if len(ages) > 1 else ages[0]), \
+                    patch.object(u, 'process_alive', side_effect=[True] + [False] * 20), \
+                    patch.object(u, 'runs_python', return_value=python), \
+                    patch.object(u, 'terminate_pid') as kill:
+                return u.recover_busy_lock(), kill.called
+
+    def test_a_widget_that_is_still_starting_is_waited_for(self):
+        self.assertEqual(self.recover(age=[1.0], windows=[False] * 8 + [True]), ('activated', False))
+
+    def test_a_widget_without_a_window_long_after_its_start_is_replaced(self):
+        self.assertEqual(self.recover(age=[3600.0]), ('cleared', True))
+        self.assertEqual(self.recover(age=[1.0, 2.0, u.STARTING_GRACE + 1]), ('cleared', True))
+
+    def test_another_program_with_an_old_widgets_number_is_left_alone(self):
+        self.assertEqual(self.recover(age=[3600.0], python=False), ('cleared', False))
+        waits = self.slept.call_count
+        # A young one is not a widget that is still starting either.
+        self.assertEqual(self.recover(age=[1.0], python=False), ('cleared', False))
+        self.assertEqual(self.slept.call_count, waits)
+
+    def test_http_errors_say_what_went_wrong(self):
+        class Response:
+            status=200
+            def __init__(self,body):self.body=body
+            def __enter__(self):return self
+            def __exit__(self,*args):pass
+            def read1(self,size):
+                body,self.body=self.body[:size],self.body[size:]
+                return body
+        for body,message in ((b'[1]','형식'),(b'<html>','형식'),(b'\xff\xfe','형식')):
+            with self.subTest(body=body),patch.object(p._OPENER,'open',return_value=Response(body)):
+                with self.assertRaisesRegex(RuntimeError,message):p.http_json('GET','https://example.invalid',{})
+        with patch.object(p._OPENER,'open',side_effect=OSError('offline')):
+            with self.assertRaisesRegex(RuntimeError,'서버 연결'):p.http_json('GET','https://example.invalid',{})
+
+    def test_a_nonsense_time_has_no_label(self):
+        for value in (-1,1e18,float('inf')):
+            self.assertEqual(p.fmt_local(value),'')
+
     def test_oversize_response_rejected(self):
         class Response:
             status=200

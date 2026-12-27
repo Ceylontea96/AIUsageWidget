@@ -90,6 +90,86 @@ class UiTests(unittest.TestCase):
             poll.assert_called_once()
             self.assertEqual(lit(),dict.fromkeys(u.FETCHERS,True))
 
+    def test_a_locked_session_scans_nothing_on_the_main_clock_either(self):
+        w=self.prepare()
+        with patch.object(u,'session_locked',return_value=True),patch.object(w,'_poll_activity') as poll:
+            w.tick()
+        self.assertTrue(w.locked)
+        poll.assert_not_called()
+
+    def test_the_footer_tells_low_from_used_up(self):
+        w=self.prepare()
+        w.toast_error=''
+        for key in ('cursor','claude'):w.enabled[key].set(False)
+        for left,text in ((80,None),(15,'GPT 한도 임박'),(0,'GPT 사용량 소진')):
+            w.snapshots['chatgpt']=ProviderSnapshot('chatgpt','Codex','Plus',True,None,'',
+                                                    main_limits=[limit('primary_window','5시간',left,FIVE_H)])
+            with patch.object(u,'session_locked',return_value=False),patch.object(w,'set_footer') as footer:
+                w.tick()
+            with self.subTest(left=left):
+                shown=footer.call_args.args[0]
+                self.assertEqual(shown,text) if text else self.assertNotIn('GPT',shown)
+
+    def test_an_old_value_is_dropped_when_its_window_resets(self):
+        w=self.prepare()
+        reset=u.time.time()+30
+        w.snapshots['chatgpt']=ProviderSnapshot('chatgpt','Codex','Plus',True,None,'',stale=True,
+                                                main_limits=[limit('primary_window','5시간',3,FIVE_H,reset)])
+        w.render('chatgpt')
+        left=lambda:w.snapshots['chatgpt'].main_limits[0].remaining_percent
+        w._drop_passed_limits(reset+10)
+        self.assertEqual(left(),3)
+        w._drop_passed_limits(reset+90)
+        self.assertIsNone(left())
+        card=w.cards['chatgpt']
+        texts=[card.rows.itemcget(item,'text') for item in card.rows.find_all() if card.rows.type(item)=='text']
+        self.assertIn('—',texts)
+        self.assertNotIn('3%',texts)
+
+    def test_the_first_picture_after_a_start_has_no_passed_values(self):
+        w=self.w
+        now=u.time.time()
+        snap=ProviderSnapshot('chatgpt','Codex','Plus',True,None,'',fetched_at=now-9000,
+                              main_limits=[limit('primary_window','5시간',3,FIVE_H,now-600),
+                                           limit('secondary_window','주간',40,WEEK,now+9000)])
+        u.save_json(u.CACHE_PATH,{'version':3,'chatgpt':u.snapshot_to_dict(snap)})
+        w.load_cache()
+        self.assertEqual([item.remaining_percent for item in w.snapshots['chatgpt'].main_limits],[None,40])
+
+    def test_an_old_claude_value_says_why_it_is_old(self):
+        w=self.w
+        failed=error_snapshot('claude','Claude','로그인이 필요합니다.','')
+        failed.internal={'requires_login':True}
+        w.claude_cli_error=failed
+        old=ProviderSnapshot('claude','Claude','Pro',True,None,'',stale=True,fetched_at=100,
+                             main_limits=[limit('five_hour','5시간',75,FIVE_H,source='claude')])
+        shown=w._claude_display_snapshot(old,200)
+        self.assertEqual(shown.main_limits[0].remaining_percent,75)
+        self.assertEqual(shown.error,'로그인이 필요합니다.')
+        self.assertTrue(shown.internal['requires_login'])
+        self.assertTrue(u.service_needs_actions(shown))
+        fresh=u.replace(old,stale=False)
+        self.assertEqual(w._claude_display_snapshot(fresh,200).error,'')
+
+    def test_a_file_change_does_not_cut_a_servers_wait_short(self):
+        w=self.prepare();w.watcher.changed.return_value=['cursor']
+        later=u.time.monotonic()+600
+        w.snapshots['cursor']=error_snapshot('cursor','Cursor','오류','',retry_after='600')
+        w.failures['cursor']=1;w.due['cursor']=later
+        w.last_environment=float('-inf')
+        with patch.object(u,'session_locked',return_value=False):w.environment(u.time.monotonic())
+        self.assertEqual(w.due['cursor'],later)
+        w.snapshots['cursor']=error_snapshot('cursor','Cursor','오류','')
+        w.last_environment=w.last_auth_scan=float('-inf')
+        with patch.object(u,'session_locked',return_value=False):w.environment(u.time.monotonic())
+        self.assertEqual(w.due['cursor'],0)
+
+    def test_a_services_dialog_that_cannot_open_lets_the_widget_go(self):
+        w=self.w
+        with patch.object(u,'styled_window',side_effect=u.tk.TclError('no window')):
+            with self.assertRaises(u.tk.TclError):w.pick_services()
+        self.assertEqual(w._overlay,0)
+
     def test_provider_disable_prevents_poll(self):
         w=self.prepare()
         self.choose_services({'cursor': False})
@@ -364,8 +444,31 @@ class UiTests(unittest.TestCase):
         w.update_queue.put(('checked', None, True, True))
         with patch.object(u,'set_over_taskbar') as zorder,patch.object(u,'lift_owned_popups'),patch.object(u.messagebox,'showinfo',return_value='ok'):
             w.drain_update_queue()
+            w.root.update()
+            u.messagebox.showinfo.assert_called_once()
         self.assertFalse(self._dropped_topmost(zorder))
         self.assertEqual(w._overlay,0)
+
+    def test_an_update_message_does_not_hold_the_clock(self):
+        w=self.prepare()
+        w.update_queue.put(('checked', None, True, True))
+        with patch.object(w,'notify') as notify:
+            w.drain_update_queue()
+            notify.assert_not_called()
+            w.root.update()
+            notify.assert_called_once()
+
+    def test_a_failed_update_check_is_not_reported_as_up_to_date(self):
+        w=self.prepare()
+        w.update_info={'version':'99.0.0'}
+        with patch.object(w,'notify') as notify:
+            w.update_queue.put(('unchecked', False))
+            w.drain_update_queue();w.root.update()
+            notify.assert_not_called()
+            w.update_queue.put(('unchecked', True))
+            w.drain_update_queue();w.root.update()
+        self.assertIn('확인하지 못했습니다',notify.call_args.args[2])
+        self.assertEqual(w.update_info,{'version':'99.0.0'})
 
     def test_update_pill_shows_only_when_pending(self):
         w=self.w
@@ -669,6 +772,7 @@ class UiTests(unittest.TestCase):
         w._update_busy=True
         with patch.object(u,'start_apply',side_effect=OSError('no helper')), patch.object(w,'notify') as notify:
             w._finish_update(Path('staged'))
+            w.root.update()
         self.assertFalse(w.closing)
         self.assertFalse(w._update_busy)
         self.assertIn('적용하지 못했습니다', notify.call_args.args[2])
@@ -878,6 +982,29 @@ class UiTests(unittest.TestCase):
         w.due['cursor']=100
         w._poll_activity(10)
         self.assertEqual(w.due['cursor'], 14)
+
+    def test_a_used_up_service_is_asked_often_only_while_in_use(self):
+        # The manual says so: work that goes on means a limit may be back.
+        w=self.prepare()
+        w.enabled['claude'].set(False)
+        for key,name in (('chatgpt','Codex'),('cursor','Cursor')):
+            w.snapshots[key]=ProviderSnapshot(key,name,'Plus',True,0,'',blocked=True,
+                                              main_limits=[limit('primary_window','5시간',0,FIVE_H)])
+            w.request_started[key]=9
+            w.due[key]=300
+        w.codex_activity=Mock(was_fast=False)
+        w.codex_activity.poll.return_value=(True,False)
+        w.codex_activity.fast.return_value=True
+        w.cursor_activity=Mock(was_fast=False)
+        w.cursor_activity.poll.return_value=True
+        w._poll_activity(10)
+        self.assertEqual((w.due['chatgpt'],w.due['cursor']),(11,14))
+        w.codex_activity.was_fast=w.cursor_activity.was_fast=True
+        w.codex_activity.poll.return_value=(False,False)
+        w.codex_activity.fast.return_value=w.cursor_activity.fast.return_value=False
+        w.cursor_activity.poll.return_value=False
+        w._poll_activity(22)
+        self.assertEqual((w.due['chatgpt'],w.due['cursor']),(322,322))
 
     def test_a_coalesced_fast_poll_keeps_each_services_pace(self):
         w=self.prepare()

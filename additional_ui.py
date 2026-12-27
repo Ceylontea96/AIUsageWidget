@@ -32,9 +32,14 @@ MAX_BODY_WORKAREA_SHARE = 0.5
 
 
 def expanded_body_budget(work_height: int, used_height: int, scale_px) -> int:
-    """Logical cap, halved work area, then whatever the card has left over."""
-    ceiling = min(scale_px(MAX_BODY_LOGICAL), max(1, int(work_height)) * MAX_BODY_WORKAREA_SHARE)
-    return max(0, int(ceiling - int(used_height)))
+    """The smallest of the logical cap, half the work area and the room left.
+
+    What the cards already use counts against the room left only. Taken off
+    the cap as well it left nothing with two cards open, and the limits
+    showed one row at a time on a screen with plenty of room.
+    """
+    room = int(work_height) - int(used_height)
+    return max(0, int(min(scale_px(MAX_BODY_LOGICAL), max(1, int(work_height)) * MAX_BODY_WORKAREA_SHARE, room)))
 
 
 def additional_count(groups) -> int:

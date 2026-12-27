@@ -32,13 +32,13 @@ from providers import (
     snapshot_from_dict,
     snapshot_to_dict,
 )
-from quota_policy import global_main_limits, main_remaining_percents, representative_percent
+from quota_policy import exhausted_reset, global_main_limits, main_remaining_percents, representative_percent
 from codex_app_server import CodexAppServer
-from runtime import AlertGate, AuthWatcher, CodexJob, PollRunner, ToastSender, WorkerJob, limiting_quota, login_present, login_status, prepare_action, session_locked, start_tool_setup
-from updater import APP_VERSION, CHECK_EVERY, LAUNCHER_EXE, download_and_stage, fetch_latest, is_git_checkout, load_feed_url, start_apply, update_confirm_text
+from runtime import AlertGate, AuthWatcher, CodexJob, PollRunner, ToastSender, WorkerJob, login_present, login_status, prepare_action, session_locked, start_tool_setup
+from updater import APP_VERSION, CHECK_EVERY, LAUNCHER_EXE, FeedError, download_and_stage, fetch_latest, is_git_checkout, load_feed_url, start_apply, update_confirm_text
 from win32_windows import (
     clamp_position, dwm_round_corners, keep_topmost_style, lift_menu_windows, lift_owned_popups, monitor_area,
-    monitor_dpi, process_alive, set_over_taskbar, show_window, terminate_pid, widget_windows, windows_for_pid,
+    monitor_dpi, process_age, process_alive, runs_python, set_over_taskbar, show_window, terminate_pid, widget_windows, windows_for_pid,
     work_area,
 )
 from win32_curtain import Curtain
@@ -313,6 +313,7 @@ def next_interval(snap, failures=0, active=False):
         failures=int(failures or 0),
         active=bool(active),
         retry_after=getattr(snap, 'retry_after', '') if snap else '',
+        reset_at=exhausted_reset(snap),
     )
 
 
@@ -576,17 +577,40 @@ def activate_existing():
     return False
 
 
+# How long a widget may take from its start to its window. About 2 s on a busy
+# PC; much more right after sign-in.
+STARTING_GRACE = 15.0
+
+
+def _lock_owner():
+    try:
+        return read_lock()[0]
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
+def _still_starting(pid):
+    age = process_age(pid) if pid else None
+    # Another program may have an earlier widget's number: nothing to wait for.
+    return age is not None and age < STARTING_GRACE and runs_python(pid)
+
+
 def recover_busy_lock():
     for _ in range(5):
         if activate_existing():
             return 'activated'
         time.sleep(0.15)
-    pid = 0
-    try:
-        pid, _ = read_lock()
-    except (OSError, ValueError, IndexError):
-        pid = 0
-    if pid and process_alive(pid):
+    pid = _lock_owner()
+    # A second click while the first widget is still starting finds no window
+    # yet. That one is not hung: wait for it instead of ending it.
+    deadline = time.monotonic() + STARTING_GRACE
+    while _still_starting(pid) and time.monotonic() < deadline:
+        time.sleep(0.25)
+        if activate_existing():
+            return 'activated'
+        pid = _lock_owner()
+    # The number may be an earlier widget's that another program has by now.
+    if pid and process_alive(pid) and runs_python(pid):
         log_launch(f'replacing hung instance {pid}')
         terminate_pid(pid)
         for _ in range(10):
@@ -1620,8 +1644,14 @@ class UsageWidget:
         self.notify(messagebox.showinfo, 'AI Usage', '바탕화면에 바로가기를 만들었습니다.\n' + str(path), parent=self.root)
 
     def pick_services(self):
-        m = self.metrics
         self.push_overlay()
+        try:
+            self._pick_services()
+        finally:
+            self.pop_overlay()
+
+    def _pick_services(self):
+        m = self.metrics
         dialog = styled_window(self.root, '서비스·로그인 관리')
         pad = m.p(20)
         chosen = {key: tk.BooleanVar(value=self.enabled[key].get()) for key in FETCHERS}
@@ -1723,11 +1753,8 @@ class UsageWidget:
             ref_x, ref_y = 0, 0
         place_on_screen_center(dialog, ref_x, ref_y)
         dialog.deiconify()
-        try:
-            dialog.grab_set()
-            dialog.wait_window()
-        finally:
-            self.pop_overlay()
+        dialog.grab_set()
+        dialog.wait_window()
 
     def apply_metrics(self):
         m = self.metrics
@@ -1992,7 +2019,8 @@ class UsageWidget:
             if additional_count(groups) and not card.collapsed:
                 used += m.p(28)
             used += m.card_gap
-        remaining = expanded_body_budget(work[3] - work[1], used, m.p)
+        # The same margin apply_mode keeps, so an open list never makes the cards scroll.
+        remaining = expanded_body_budget(work[3] - work[1], used + m.p(12), m.p)
         for key in FETCHERS:
             self.cards[key].set_additional_layout(self.additional_open == key, remaining)
         self.apply_mode((x, y, work, monitor))
@@ -2214,7 +2242,7 @@ class UsageWidget:
                     continue
                 if cache.get('version') != 3:
                     continue
-                self.snapshots[key] = snap
+                self.snapshots[key] = without_passed_limits(snap, time.time())
                 restored_any = True
                 self.render(key, relayout=False)
             except (ValueError, TypeError, AttributeError, OverflowError):
@@ -2343,6 +2371,13 @@ class UsageWidget:
                 break
         if label and chosen.plan != label:
             chosen = replace(chosen, plan=label)
+        failed = self.claude_cli_error
+        if chosen.ok and chosen.stale and failed is not None and failed is not chosen:
+            # Only an old value is left: say why, and offer to sign in or retry.
+            internal = dict(chosen.internal or {})
+            if (failed.internal or {}).get('requires_login'):
+                internal['requires_login'] = True
+            chosen = replace(chosen, error=failed.error, internal=internal)
         return chosen
 
     def _request_fast_poll(self, key, now):
@@ -2437,10 +2472,21 @@ class UsageWidget:
             self.last_auth_scan = now
             for key in self.watcher.changed(now):
                 if self.enabled[key].get():
-                    self.runner.cancel(key)
                     # A new login needs a fresh Codex app-server or Cursor worker.
+                    waiting = self._told_to_wait(key, now)
+                    self.runner.cancel(key)
                     self.runner.reset(key)
-                    self.due[key] = 0
+                    if not waiting:
+                        self.due[key] = 0
+
+    def _told_to_wait(self, key, now):
+        """The server named a time to come back and it is not here yet.
+
+        Cursor writes much more than its login to the watched files, so a
+        change there is no reason to ask again before that time.
+        """
+        snap = self.snapshots.get(key)
+        return bool(self.failures[key] and self.due[key] > now and getattr(snap, 'retry_after', ''))
 
     def accept(self, key, snap, *, is_new=False):
         now = time.monotonic()
@@ -2469,6 +2515,7 @@ class UsageWidget:
                 error=snap.error,
                 retry_after=getattr(snap, 'retry_after', ''),
             )
+        snap = without_passed_limits(snap, time.time())
         until = self.usage_until
         if key not in ('chatgpt', 'claude') and snap.ok and usage_dropped(previous, snap):
             until[key] = now + ACTIVE_HOLD
@@ -2489,16 +2536,17 @@ class UsageWidget:
             self.save_cache()
             if self.notifications.get() and not self.locked and self.enabled[key].get():
                 before = dict(self.alerts.state)
-                severity = self.alerts.observe(key, snap)
+                crossed = self.alerts.crossed(key, snap)
                 if self.alerts.state != before:
                     try:
                         save_json(ALERT_PATH, self.alerts.state)
                     except OSError:
                         self.toast_error = '알림 상태 저장 실패'
-                if severity:
-                    remaining, label = limiting_quota(snap)
-                    title, body = quota_alert_copy(key, severity, remaining, label)
-                    self.toast.send(key, title, body)
+                if crossed:
+                    # One toast, titled by the most limiting, with a line for each.
+                    copies = [quota_alert_copy(key, severity, item.remaining_percent, item.display_name)
+                              for severity, item in crossed]
+                    self.toast.send(key, copies[0][0], '\n'.join(body for _, body in copies))
 
     def _schedule_poll(self, key, snap, now, *, active):
         if self.failures[key]:
@@ -2677,16 +2725,25 @@ class UsageWidget:
                 card.refresh_clock(now)
         self.refresh_design_status()
 
+    def _drop_passed_limits(self, now):
+        """Old values whose window has reset since they were drawn."""
+        for key, snap in list(self.snapshots.items()):
+            current = without_passed_limits(snap, now)
+            if current is not snap:
+                self.snapshots[key] = current
+                self.render(key)
+
     def _tick_once(self):
         """One pass of the widget clock. Returns the delay to the next pass."""
         self.drain_update_queue()
         if self.closing:
             # Installing an update closed the widget from inside the queue.
             return None
+        self._drop_passed_limits(time.time())
         self._refresh_visible_clocks()
         now = time.monotonic()
         self.environment(now)
-        if not self.preview:
+        if not self.preview and not self.locked:
             self._poll_activity(now)
         completed = []
         for key, snap, error in self.runner.poll(now):
@@ -2714,6 +2771,7 @@ class UsageWidget:
         active = [k for k, s in self.runner.slots.items() if not s.expired]
         failed = [TITLES[k] for k, v in self.failures.items() if v and self.enabled[k].get()]
         enabled_snaps = [self.snapshots[k] for k in FETCHERS if self.enabled[k].get() and k in self.snapshots]
+        notice, urgent = limit_notice(enabled_snaps)
         if self.locked:
             self.set_footer('잠금 중 · 조회 일시 중지', MUTED, STALE_STRIP)
         elif active:
@@ -2726,8 +2784,8 @@ class UsageWidget:
             self.set_footer('조회 꺼짐 · 우클릭으로 켜기', MUTED, STALE_STRIP)
         elif self.preview:
             self.set_footer('미리보기 · 실제 계정 조회 없음', MUTED, CODEX)
-        elif any(service_state(s) == 'danger' for s in enabled_snaps):
-            self.set_footer('사용량 소진', MUTED, DANGER)
+        elif notice:
+            self.set_footer(notice, MUTED, DANGER if urgent else WARN)
         elif any(s.stale for s in enabled_snaps):
             self.set_footer('일부 데이터 이전 기준', MUTED, STALE_STRIP)
         else:
@@ -2795,13 +2853,26 @@ class UsageWidget:
             return
 
         def work():
-            info = fetch_latest(feed) if feed else None
-            self.update_queue.put(('checked', info, notify, bool(feed)))
+            try:
+                self.update_queue.put(('checked', fetch_latest(feed), notify, True))
+            except FeedError:
+                self.update_queue.put(('unchecked', notify))
 
         threading.Thread(target=work, daemon=True, name='update-check').start()
 
     def check_update_now(self):
         self.check_update(force=True, notify=True)
+
+    def _tell(self, text):
+        """A message box about updates, opened after the running pass of the clock.
+
+        Opened inside it, the box held that pass until it was closed, and
+        polling and the countdowns stood still meanwhile.
+        """
+        def show():
+            if not self.closing:
+                self.notify(messagebox.showinfo, '업데이트', text, parent=self.root)
+        self.root.after(0, show)
 
     def drain_update_queue(self):
         try:
@@ -2814,11 +2885,15 @@ class UsageWidget:
                     self.set_update_chrome()
                     if notify:
                         if not had_feed:
-                            self.notify(messagebox.showinfo, '업데이트', '배포 주소가 없습니다.\nfeed_url.txt에 latest.json 공개 주소를 넣으면 친구가 업데이트를 받을 수 있습니다.', parent=self.root)
+                            self._tell('배포 주소가 없습니다.\nfeed_url.txt에 latest.json 공개 주소를 넣으면 친구가 업데이트를 받을 수 있습니다.')
                         elif info:
-                            self.notify(messagebox.showinfo, '업데이트', f"{info['version']} 을 받을 수 있습니다.", parent=self.root)
+                            self._tell(f"{info['version']} 을 받을 수 있습니다.")
                         else:
-                            self.notify(messagebox.showinfo, '업데이트', f'이미 최신입니다. ({APP_VERSION})', parent=self.root)
+                            self._tell(f'이미 최신입니다. ({APP_VERSION})')
+                elif kind == 'unchecked':
+                    # Nothing new is known, so an update found earlier still stands.
+                    if item[1]:
+                        self._tell('업데이트를 확인하지 못했습니다.\n인터넷 연결을 확인하거나 잠시 뒤 다시 시도하세요.')
                 elif kind == 'downloaded':
                     self._finish_update(item[1])
                     if self.closing:
@@ -2826,7 +2901,7 @@ class UsageWidget:
                 elif kind == 'failed':
                     self._update_busy = False
                     self.set_update_chrome()
-                    self.notify(messagebox.showinfo, '업데이트', item[1], parent=self.root)
+                    self._tell(item[1])
         except queue.Empty:
             pass
 
@@ -2865,7 +2940,7 @@ class UsageWidget:
             # Nothing was replaced yet, so the running version simply stays.
             self._update_busy = False
             self.set_update_chrome()
-            self.notify(messagebox.showinfo, '업데이트', '업데이트를 적용하지 못했습니다. 잠시 뒤 다시 시도하세요.', parent=self.root)
+            self._tell('업데이트를 적용하지 못했습니다. 잠시 뒤 다시 시도하세요.')
             return
         self.close()
 
@@ -2878,6 +2953,8 @@ class UsageWidget:
         try:
             self.update_pill.hide()
             self.mini_pill.hide()
+            # Ending the workers can take seconds; do not leave a frozen window up.
+            self.root.withdraw()
         except tk.TclError:
             pass
         self.runner.close()

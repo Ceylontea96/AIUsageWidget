@@ -172,6 +172,16 @@ class RingMomentTests(unittest.TestCase):
         self.show(card, snap(4), 14.0)
         self.assertIsNotNone(card._pulse_t0, 'nearly out is another step down')
 
+    def test_running_out_ends_at_the_rings_own_thickness(self):
+        # At 0% no light keeps the card painting, so the last beat has to end it.
+        card = self.card(snap(30))
+        self.show(card, snap(0), 11.0)
+        self.assertIsNotNone(card._pulse_t0)
+        self.frames(card, 11.0, 14.0)
+        self.assertIsNone(card._pulse_t0)
+        self.assertEqual(card._ring_signature[3], self.m.p(7))
+        self.assertIsNone(card._frame_interval())
+
     def test_a_small_rise_is_not_a_reset(self):
         card = self.card(snap(40))
         self.show(card, snap(40 + u.REFILL_JUMP - 1), 11.0)

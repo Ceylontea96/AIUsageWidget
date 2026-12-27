@@ -176,6 +176,7 @@ class CodexAppServer:
         self._process: subprocess.Popen | None = None
         self._pending: dict[int, dict[str, Any]] = {}
         self._next_id = 1
+        self._ending: threading.Thread | None = None
         self.starts = 0
 
     # -- public -----------------------------------------------------------
@@ -188,11 +189,20 @@ class CodexAppServer:
         return result
 
     def restart(self) -> None:
-        """Drop the server; the next read starts a fresh one."""
-        self._stop()
+        """Drop the server; the next read starts a fresh one.
+
+        The window calls this from its own thread and ending the process tree
+        takes a taskkill, so that part runs on a thread of its own.
+        """
+        process = self._detach()
+        if process is not None:
+            self._ending = threading.Thread(target=self._end, args=(process,), daemon=True,
+                                            name="codex-app-server-ending")
+            self._ending.start()
 
     def close(self) -> None:
         self._stop(graceful=True)
+        self._wait_for_ending(3)
 
     @property
     def running(self) -> bool:
@@ -204,6 +214,8 @@ class CodexAppServer:
         if self.running:
             return
         self._stop()
+        # Two servers must not share the Codex login, so the old one goes first.
+        self._wait_for_ending(10)
         executable = self._executable or resolve_codex_executable()
         if executable is None:
             raise CodexAppServerError("Codex CLI를 찾지 못했습니다. 설치하고 로그인한 뒤 새로고침하세요.")
@@ -295,14 +307,27 @@ class CodexAppServer:
                     for waiter in self._pending.values():
                         waiter["event"].set()
 
-    def _stop(self, graceful: bool = False) -> None:
+    def _wait_for_ending(self, timeout: float) -> None:
+        ending = self._ending
+        if ending is not None:
+            ending.join(timeout)
+
+    def _detach(self) -> subprocess.Popen | None:
+        """Take the server out of use and wake whoever waits for its answer."""
         with self._state:
             process, self._process = self._process, None
             pending, self._pending = self._pending, {}
         for waiter in pending.values():
             waiter["event"].set()
-        if process is None:
-            return
+        return process
+
+    def _stop(self, graceful: bool = False) -> None:
+        process = self._detach()
+        if process is not None:
+            self._end(process, graceful)
+
+    @staticmethod
+    def _end(process: subprocess.Popen, graceful: bool = False) -> None:
         if graceful and process.poll() is None:
             try:
                 process.stdin.close()   # the server exits on end of input

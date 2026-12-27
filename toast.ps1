@@ -1,7 +1,13 @@
 $ErrorActionPreference = 'Stop'
 $payload = [Console]::In.ReadToEnd() | ConvertFrom-Json
 $key = [string]$payload.key
-if ($key -notin @('chatgpt','cursor','test')) { exit 2 }
+$pages = @{
+    chatgpt = 'https://chatgpt.com/codex/settings/usage'
+    cursor = 'https://cursor.com/dashboard/usage'
+    claude = 'https://claude.ai/settings/usage'
+    test = 'https://chatgpt.com/codex/settings/usage'
+}
+if (-not $pages.ContainsKey($key)) { exit 2 }
 [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
 [Windows.UI.Notifications.ToastNotifier, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
 [Windows.UI.Notifications.NotificationSetting, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
@@ -9,7 +15,7 @@ if ($key -notin @('chatgpt','cursor','test')) { exit 2 }
 [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
 $title = [Security.SecurityElement]::Escape([string]$payload.title)
 $body = [Security.SecurityElement]::Escape([string]$payload.body)
-$url = if ($key -eq 'cursor') { 'https://cursor.com/dashboard/usage' } else { 'https://chatgpt.com/codex/settings/usage' }
+$url = $pages[$key]
 $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
 $xml.LoadXml("<toast activationType='protocol' launch='$url'><visual><binding template='ToastGeneric'><text>$title</text><text>$body</text></binding></visual></toast>")
 $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Jinho.AIUsageWidget')

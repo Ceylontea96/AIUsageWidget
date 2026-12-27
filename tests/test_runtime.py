@@ -7,8 +7,11 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
+import runtime
+import widget_theme
 from providers import ProviderSnapshot, QuotaItem, error_snapshot, snapshot_to_dict
 from runtime import AlertGate, AuthWatcher, PollRunner, WorkerJob, login_present, login_status, prepare_action, tool_setup_command
+from tests.support import integration
 
 
 def quota(raw_id, remaining, window=18000.0, name='5시간'):
@@ -58,6 +61,74 @@ class RuntimeTests(unittest.TestCase):
         gate=AlertGate()
         self.assertEqual(gate.observe('cursor',value),2)
         self.assertIsNone(gate.observe('cursor',value))
+
+    def test_each_limit_alerts_on_its_own(self):
+        def cursor(auto, api):
+            return snap(auto,main_limits=[quota('autoPercentUsed',auto,None,'Cursor Models'),
+                                          quota('apiPercentUsed',api,None,'Other Models')])
+        gate=AlertGate()
+        names=lambda value:[(severity,item.display_name) for severity,item in gate.crossed('cursor',value)]
+        self.assertEqual(names(cursor(80,0)),[(2,'Other Models')])
+        # Other Models stays used up; the limit that matters now still speaks.
+        self.assertEqual(names(cursor(9,0)),[(1,'Cursor Models')])
+        self.assertEqual(names(cursor(0,0)),[(2,'Cursor Models')])
+        self.assertEqual(names(cursor(0,0)),[])
+        self.assertEqual(names(cursor(100,100)),[])
+        self.assertEqual(names(cursor(5,0)),[(2,'Other Models'),(1,'Cursor Models')])
+
+    def test_state_of_an_older_version_does_not_repeat_alerts(self):
+        both=lambda five,week:snap(five,main_limits=[quota('primary_window',five),quota('secondary_window',week,604800.0,'주간')])
+        gate=AlertGate({'chatgpt':2})
+        self.assertEqual(gate.crossed('chatgpt',both(0,5)),[])
+        self.assertNotIn('chatgpt',gate.state)
+        self.assertEqual(gate.crossed('chatgpt',both(0,5)),[])
+        gate=AlertGate({'chatgpt':1})
+        self.assertEqual([severity for severity,_ in gate.crossed('chatgpt',both(0,50))],[2])
+
+    def test_state_of_an_older_version_holds_until_clear_recovery(self):
+        for first,then,alert in ((11,10,None),(12,10,None),(11,0,2),(13,10,1)):
+            with self.subTest(first=first,then=then):
+                gate=AlertGate({'chatgpt':1})
+                self.assertIsNone(gate.observe('chatgpt',snap(first)))
+                self.assertEqual(gate.observe('chatgpt',snap(then)),alert)
+        # It was sent for the used up quota; the other one has not spoken yet.
+        cursor=lambda auto:snap(auto,main_limits=[quota('autoPercentUsed',auto,None,'Cursor Models'),
+                                                  quota('apiPercentUsed',0,None,'Other Models')])
+        gate=AlertGate({'cursor':2})
+        self.assertEqual(gate.crossed('cursor',cursor(11)),[])
+        self.assertEqual([(severity,item.display_name) for severity,item in gate.crossed('cursor',cursor(10))],
+                         [(1,'Cursor Models')])
+
+    def test_every_service_has_a_notification(self):
+        script=Path(runtime.__file__).with_name('toast.ps1').read_text(encoding='utf-8-sig')
+        for key,url in widget_theme.URLS.items():
+            with self.subTest(key=key):
+                self.assertIn(f"{key} = '{url}'",script)
+
+    def test_notifications_run_where_scripts_are_blocked(self):
+        sender=runtime.ToastSender()
+        with patch.object(runtime.subprocess,'run') as run:
+            run.return_value.returncode=0
+            sender.send('claude','title','body')
+            self.assertEqual(sender.results.get(timeout=5),'')
+        command=run.call_args.args[0]
+        self.assertEqual(command[command.index('-ExecutionPolicy')+1],'Bypass')
+        self.assertLess(command.index('-ExecutionPolicy'),command.index('-File'))
+
+    @integration('starts PowerShell')
+    def test_the_notification_script_runs_as_the_widget_runs_it(self):
+        # An unknown service ends the script itself with 2, before anything is shown.
+        real=runtime.subprocess.run
+        codes=[]
+        def run(*args,**kwargs):
+            result=real(*args,**kwargs)
+            codes.append(result.returncode)
+            return result
+        with patch.object(runtime.subprocess,'run',side_effect=run):
+            sender=runtime.ToastSender()
+            sender.send('nobody','title','body')
+            sender.results.get(timeout=20)
+        self.assertEqual(codes,[2])
 
     def test_auth_creation_change_delete_and_wal(self):
         with tempfile.TemporaryDirectory() as directory:

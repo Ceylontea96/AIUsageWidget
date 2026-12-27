@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import providers as p
 import usage_widget as u
-from polling import PollingPolicy, next_poll_delay, policy_for, retry_after_delay
+from polling import RESET_SETTLE, PollingPolicy, next_poll_delay, policy_for, retry_after_delay
 from runtime import limiting_quota
 
 
@@ -138,6 +138,15 @@ class PollingPolicyTests(unittest.TestCase):
         self.assertEqual(policy_for('cursor').active_interval, 5)
         self.assertEqual(replace(policy_for('cursor'), active_interval=2), policy_for('chatgpt'))
         self.assertNotIn('claude', __import__('polling').POLICIES)
+
+    def test_a_used_up_limit_is_checked_again_when_it_resets(self):
+        policy = PollingPolicy()
+        used_up = dict(ok=True, blocked=True, hero_percent=0, main_remaining=[0], now=1000)
+        self.assertEqual(next_poll_delay(policy, **used_up, reset_at=1040), 40 + RESET_SETTLE)
+        self.assertEqual(next_poll_delay(policy, **used_up, reset_at=9000), 300)
+        self.assertEqual(next_poll_delay(policy, **used_up, reset_at=900), 30, 'already due: the ordinary pace')
+        for unknown in (None, float('nan'), 'soon'):
+            self.assertEqual(next_poll_delay(policy, **used_up, reset_at=unknown), 300)
 
     def test_retry_after_integer_is_not_clamped(self):
         policy = PollingPolicy(max_backoff=900)
